@@ -1,0 +1,251 @@
+plan_id: "20260615-ja-netfilter-classtransform-plugin"
+objective: "基于 ja-netfilter 插件机制和 Lenni0451/ClassTransform，实现一个 Gradle 管理的 ja-netfilter 插件项目，用于在 ja-netfilter 插件初始化时引导启动 ClassTransform。"
+created_at: "2026-06-15T00:00:00+08:00"
+created_by: "gem-planner"
+status: completed
+tldr: |
+  创建一个最小可构建的 Java/Gradle ja-netfilter 插件项目：通过 manifest 的 JANF-Plugin-Entry 指向 PluginEntry 实现，init(Environment, PluginConfig) 中从 Environment 获取 Instrumentation，创建并持有 ClassTransform TransformerManager，注册具体 @CTransformer 类并 hookInstrumentation；getTransformers() 返回空列表，避免混用 ja-netfilter MyTransformer 机制。第二波补齐使用文档并执行构建、manifest、shadow/relocation 与部署路径验证。
+
+plan_metrics:
+  wave_1_task_count: 1
+  total_dependencies: 2
+  risk_score: medium
+quality_warnings:
+  - "ja-netfilter 与 ClassTransform 都注册 ClassFileTransformer，transformer 顺序存在运行时风险；首版只做最小 hook，并在 README 中说明验证方式。"
+  - "BasicClassProvider 不支持扫描全部类；计划要求显式注册具体 @CTransformer 类名，不能使用包通配注册。"
+  - "当前目录可能不是 git 仓库；执行与验证不得依赖 git。"
+
+open_questions:
+  - question: "最终发布的插件名称、作者、版本是否需要固定为特定值？"
+    context: "PluginEntry 需要 getName/getAuthor，可选 getVersion/getDescription；若用户未指定，先使用项目名与占位作者。"
+    type: nice_to_know
+    affects: ["T1-core-gradle-plugin"]
+  - question: "示例 transformer 应针对哪个真实类做 transform？"
+    context: "当前目标是骨架；示例 @CTransformer 应避免绑定具体业务目标，可作为 no-op/模板式 transformer。"
+    type: nice_to_know
+    affects: ["T1-core-gradle-plugin", "T2-docs-usage"]
+
+pre_mortem:
+  overall_risk_level: medium
+  critical_failure_modes:
+    - scenario: "ClassTransform hookInstrumentation 注册顺序早于 ja-netfilter dispatcher，导致目标类 transform 顺序与预期不同。"
+      likelihood: medium
+      impact: high
+      mitigation: "首版 getTransformers() 返回空列表，不混用 MyTransformer；README 明确顺序风险与需要在目标应用中验证实际 transform 行为。"
+    - scenario: "未 shadow/relocate ClassTransform 或 ASM，运行时与目标应用或 ja-netfilter 依赖冲突。"
+      likelihood: medium
+      impact: high
+      mitigation: "Gradle 使用 Shadow JAR；对 net.lenni0451.classtransform 与 org.objectweb.asm 进行 relocation；验证打包产物包含 relocated 类。"
+    - scenario: "错误使用 addTransformer 包通配或依赖 BasicClassProvider#getAllClasses，导致 transformer 未注册。"
+      likelihood: medium
+      impact: medium
+      mitigation: "实现任务要求只注册具体 @CTransformer 类名；代码注释与 README 说明扩展方式。"
+  assumptions:
+    - "项目使用普通 Java Gradle 项目即可满足首版骨架目标。"
+    - "ja-netfilter core API 使用 JitPack 坐标 com.gitee.ja-netfilter:ja-netfilter:2025.3.0 以跟随当前发布版本。"
+    - "ClassTransform 子模块按官方 wiki 添加 additionalclassprovider、mixinstranslator、mixinsdummy，版本与 core 统一为 1.15.0。"
+    - "ClassTransform 推荐初始化链为 TransformerManager + BasicClassProvider + addTransformer(具体类名) + hookInstrumentation。"
+
+implementation_specification:
+  - "创建 settings.gradle、build.gradle、src/main/java、src/main/resources 等标准 Gradle Java 项目结构。"
+  - "build.gradle 使用 mavenCentral、java 插件、com.github.johnrengelman.shadow 插件；声明 ClassTransform 依赖与 ja-netfilter API compileOnly 依赖/兜底说明；jar/shadowJar manifest 写入 JANF-Plugin-Entry。"
+  - "PluginEntry 实现 com.janetfilter.core.plugin.PluginEntry：getName/getAuthor/getVersion/getDescription/init/getTransformers；init 中获取 Environment#getInstrumentation，创建并保存 TransformerManager，显式 addTransformer 示例 transformer 类名，调用 hookInstrumentation。"
+  - "getTransformers() 必须返回空列表，避免与 ja-netfilter MyTransformer 机制冲突。"
+  - "示例 @CTransformer 类必须可编译且作为模板存在，不引入真实业务 transform 假设。"
+  - "README 说明构建、产物、部署到 ja-netfilter 同级 plugins/ 或 plugins-<app>/、运行时风险和新增 transformer 的显式注册方式。"
+
+contracts:
+  - from_task: "T1-core-gradle-plugin"
+    to_task: "T2-docs-usage"
+    interface: "实际创建的文件路径、插件入口类名、示例 transformer 类名、构建产物名"
+    format: "在任务完成记录中列出 path=value 清单，供 README 精确引用"
+  - from_task: "T1-core-gradle-plugin"
+    to_task: "T3-build-package-validation"
+    interface: "可执行 Gradle 项目与预期 shadowJar 产物"
+    format: "项目根目录包含 Gradle wrapper 或可用系统 gradle；产物位于 build/libs/*.jar"
+
+reviewer_focus:
+  - "manifest 主属性 JANF-Plugin-Entry 是否写入普通 jar 与 shadow jar"
+  - "getTransformers() 是否保持空列表"
+  - "是否只显式注册具体 @CTransformer 类名，未使用包通配"
+  - "shadow relocation 是否覆盖 ClassTransform 与 ASM"
+  - "README 是否说明 transformer 顺序风险与部署路径"
+prd_update_recommended: false
+
+tasks:
+  - id: "T1-core-gradle-plugin"
+    task_id: "T1-core-gradle-plugin"
+    title: "创建 Gradle Java ja-netfilter + ClassTransform 插件骨架"
+    description: "创建最小 Gradle Java 项目、Shadow 打包配置、PluginEntry 实现与示例 @CTransformer；确保插件初始化时通过 ClassTransform TransformerManager hook Instrumentation。"
+    wave: 1
+    agent: "gem-implementer"
+    status: completed
+    covers:
+      - "Gradle Java 项目骨架"
+      - "PluginEntry 实现"
+      - "示例 @CTransformer"
+      - "Shadow JAR 与 manifest 配置"
+    dependencies: []
+    deps: []
+    conflicts_with: []
+    context_files:
+      - path: "settings.gradle"
+        description: "待创建：Gradle 项目名称配置。"
+      - path: "build.gradle"
+        description: "待创建：Java、Shadow、依赖、manifest 与 relocation 配置。"
+      - path: "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java"
+        description: "待创建：ja-netfilter PluginEntry 实现，负责启动 ClassTransform。"
+      - path: "src/main/java/settingdust/janet/classtransform/transformer/ExampleTransformer.java"
+        description: "待创建：示例 @CTransformer 模板类。"
+      - path: "src/main/resources/META-INF/MANIFEST.MF"
+        description: "可选待创建：若不完全由 Gradle manifest 生成，可放置 manifest 模板。"
+    deliverable_files:
+      - "settings.gradle"
+      - "build.gradle"
+      - "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java"
+      - "src/main/java/settingdust/janet/classtransform/transformer/ExampleTransformer.java"
+      - "src/main/resources/"
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - "项目可由 Gradle 构建普通 jar 和 shadow jar。"
+      - "shadow jar manifest 包含 JANF-Plugin-Entry，值指向实际 PluginEntry 类。"
+      - "PluginEntry.init(Environment, PluginConfig) 使用 Environment#getInstrumentation 启动 ClassTransform。"
+      - "getTransformers() 返回空列表。"
+      - "TransformerManager 注册具体 @CTransformer 类名，不使用包通配。"
+      - "ClassTransform 与 ASM 被 relocation 或有明确冲突规避配置。"
+    success_criteria:
+      - "执行 ./gradlew clean shadowJar 或 gradle clean shadowJar 成功。"
+      - "build/libs 中生成可部署插件 jar。"
+      - "jar manifest 可读到 JANF-Plugin-Entry。"
+    tech_stack:
+      - "Java"
+      - "Gradle"
+      - "Shadow plugin"
+      - "ja-netfilter plugin API"
+      - "Lenni0451/ClassTransform"
+    test_coverage: "构建级验证为主；首版示例 transformer 不要求业务单测。"
+    handoff:
+      do_not_reinvestigate:
+        - "不要重新设计为 ja-netfilter MyTransformer 机制；本计划已决定 getTransformers() 返回空列表。"
+        - "不要使用 addTransformer(pkg.*) 或 addTransformer(pkg.**)；BasicClassProvider 不支持全量类扫描。"
+      required_test_first: "先确认当前目录 E:\\Projects\\ja-net-classtransform 存在并可写；若已有文件，先避免覆盖用户内容。"
+      target_files:
+        - "settings.gradle"
+        - "build.gradle"
+        - "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java"
+        - "src/main/java/settingdust/janet/classtransform/transformer/ExampleTransformer.java"
+      minimal_change: "只创建最小可构建骨架与必要模板代码，不引入真实目标类 transform 或额外框架。"
+      acceptance_checks:
+        - "./gradlew clean shadowJar"
+        - "jar tf build/libs/*.jar"
+        - "jar xf 或 unzip 查看 META-INF/MANIFEST.MF 中 JANF-Plugin-Entry"
+
+  - id: "T2-docs-usage"
+    task_id: "T2-docs-usage"
+    title: "编写 README 使用、部署与扩展说明"
+    description: "补充 README，说明项目用途、构建命令、插件部署目录、manifest 入口、ClassTransform transformer 注册方式、shadow/relocation 目的与运行时顺序风险。"
+    wave: 2
+    agent: "gem-documentation-writer"
+    status: completed
+    covers:
+      - "README 或使用说明"
+      - "部署到 ja-netfilter plugins 目录的步骤"
+      - "新增 @CTransformer 的扩展说明"
+    dependencies: ["T1-core-gradle-plugin"]
+    deps: ["T1-core-gradle-plugin"]
+    conflicts_with: []
+    context_files:
+      - path: "README.md"
+        description: "待创建：用户使用与部署说明。"
+      - path: "build.gradle"
+        description: "引用实际构建任务、产物名、relocation 配置。"
+      - path: "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java"
+        description: "引用实际插件入口类名与 transformer 注册位置。"
+    deliverable_files:
+      - "README.md"
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - "README 包含构建命令和预期产物路径。"
+      - "README 说明将插件 jar 放入 ja-netfilter 同级 plugins/ 或 plugins-<app>/。"
+      - "README 明确 JANF-Plugin-Entry 指向入口类。"
+      - "README 说明新增 transformer 必须显式注册具体类名。"
+      - "README 说明 transformer 顺序、重转换和依赖冲突风险。"
+    success_criteria:
+      - "用户可按 README 从空环境执行构建并定位产物。"
+      - "用户可按 README 知道如何部署到 ja-netfilter 插件目录。"
+    task_type: documentation
+    audience: developers
+    coverage_matrix:
+      - "构建：Gradle clean/shadowJar"
+      - "部署：plugins/ 与 plugins-<app>/"
+      - "扩展：新增 @CTransformer + 显式注册"
+      - "风险：transformer 顺序、retransform、依赖冲突"
+    handoff:
+      do_not_reinvestigate:
+        - "沿用 T1 的实际包名、入口类名和产物名，不另起命名方案。"
+      required_test_first: "阅读 T1 实际交付文件，确保 README 命令和路径与代码一致。"
+      target_files:
+        - "README.md"
+      minimal_change: "只写必要开发者说明，不扩写无关 ja-netfilter 原理教程。"
+      acceptance_checks:
+        - "README.md 中包含 shadowJar、JANF-Plugin-Entry、plugins/、plugins-<app>/、显式注册 transformer、顺序风险。"
+
+  - id: "T3-build-package-validation"
+    task_id: "T3-build-package-validation"
+    title: "验证构建、manifest、打包内容与部署说明一致性"
+    description: "执行构建和产物检查，确认 shadow jar 可生成、manifest 入口正确、relocation 生效或配置存在，并核对 README 的部署说明与实际产物一致。"
+    wave: 2
+    agent: "gem-reviewer"
+    status: completed
+    covers:
+      - "Gradle 构建/打包验证"
+      - "manifest 检查"
+      - "Shadow relocation 检查"
+      - "文档与产物一致性检查"
+    dependencies: ["T1-core-gradle-plugin"]
+    deps: ["T1-core-gradle-plugin"]
+    conflicts_with: []
+    context_files:
+      - path: "build.gradle"
+        description: "检查构建任务、manifest 和 relocation。"
+      - path: "build/libs/"
+        description: "构建后产物目录。"
+      - path: "README.md"
+        description: "若 T2 已完成，同时检查文档与产物一致性；若并行未完成，则只记录待复核项。"
+    deliverable_files:
+      - "验证记录：构建命令输出摘要、manifest 检查结果、jar 内容检查结果"
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - "Gradle 构建成功，生成 shadow jar。"
+      - "manifest 中存在 JANF-Plugin-Entry 且值为实际入口类。"
+      - "jar 内容中不存在未 relocation 的 ClassTransform/ASM 冲突路径，或 build.gradle 明确配置 relocation。"
+      - "README 中的部署路径与产物名和 ja-netfilter 插件机制一致。"
+    success_criteria:
+      - "验证命令全部通过，或失败时给出具体文件、命令和修复建议。"
+      - "不依赖 git 状态完成验证。"
+    requires_review: true
+    review_depth: standard
+    review_security_sensitive: false
+    handoff:
+      do_not_reinvestigate:
+        - "验证重点是构建产物和计划内约束，不做大范围架构重评。"
+      required_test_first: "优先运行 Gradle 构建；若缺少 Gradle wrapper，可使用系统 gradle，并在结果中注明。"
+      target_files:
+        - "build.gradle"
+        - "README.md"
+        - "build/libs/*.jar"
+      minimal_change: "验证任务不应实现新功能；若发现问题，提出最小修复建议或交回 T1/T2。"
+      acceptance_checks:
+        - "./gradlew clean shadowJar 或 gradle clean shadowJar"
+        - "jar tf build/libs/*.jar"
+        - "jar xf <plugin.jar> META-INF/MANIFEST.MF 后检查 JANF-Plugin-Entry"
+        - "检查 jar 包中 relocated ClassTransform/ASM 路径"

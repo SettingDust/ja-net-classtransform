@@ -1,0 +1,322 @@
+{
+  "context_envelope": {
+    "meta": {
+      "plan_id": "20260615-ja-netfilter-classtransform-plugin",
+      "created_at": "2026-06-15T00:00:00+08:00",
+      "last_updated": "2026-06-15T00:00:00+08:00",
+      "version": 1,
+      "source": [
+        "user-provided task_definition",
+        "user-provided context_snapshot",
+        "memory_seed facts"
+      ]
+    },
+    "scope": {
+      "purpose": [
+        "Reusable implementation context for future agents/calls.",
+        "Avoid re-discovery of ja-netfilter plugin entry and ClassTransform bootstrap decisions."
+      ],
+      "applies_to": [
+        "Gradle-managed Java ja-netfilter plugin skeleton",
+        "ClassTransform bootstrap from ja-netfilter PluginEntry.init"
+      ],
+      "non_goals": [
+        "Do not implement real target application bytecode transformations in the plan phase.",
+        "Do not replace this with ja-netfilter MyTransformer-based implementation.",
+        "Do not depend on git repository state."
+      ]
+    },
+    "tech_stack": [
+      {
+        "name": "Java",
+        "version": "unspecified",
+        "usage_context": "PluginEntry implementation and @CTransformer classes.",
+        "config_files": ["build.gradle"]
+      },
+      {
+        "name": "Gradle",
+        "version": "unspecified",
+        "usage_context": "Build, dependency management, jar/shadowJar packaging.",
+        "config_files": ["settings.gradle", "build.gradle"]
+      },
+      {
+        "name": "Shadow plugin",
+        "version": "unspecified",
+        "usage_context": "Produce deployable plugin jar and relocate ClassTransform/ASM to reduce runtime conflicts.",
+        "config_files": ["build.gradle"]
+      },
+      {
+        "name": "ja-netfilter plugin API",
+        "version": "unspecified",
+        "usage_context": "PluginEntry, Environment, PluginConfig, manifest JANF-Plugin-Entry.",
+        "config_files": ["build.gradle", "META-INF/MANIFEST.MF"]
+      },
+      {
+        "name": "Lenni0451/ClassTransform",
+        "version": "unspecified",
+        "usage_context": "TransformerManager, BasicClassProvider, @CTransformer, hookInstrumentation.",
+        "config_files": ["build.gradle"]
+      }
+    ],
+    "conventions": [
+      "Use ordinary Gradle Java project layout: src/main/java and src/main/resources.",
+      "Manifest main attribute JANF-Plugin-Entry points to the ja-netfilter plugin entry class.",
+      "PluginEntry.getTransformers() returns an empty list for this design.",
+      "Register ClassTransform transformers by concrete @CTransformer class name only."
+    ],
+    "constraints": {
+      "hard": [
+        "Only write plan files during planning; do not implement project code in this phase.",
+        "Execution plan must be file-level clear and runnable by implementation agents.",
+        "Current directory may not be a git repo; do not rely on git commands.",
+        "getTransformers() must return an empty list to avoid conflict with ja-netfilter MyTransformer mechanism.",
+        "Do not depend on BasicClassProvider#getAllClasses or package wildcard transformer registration."
+      ],
+      "soft": [
+        "Prefer minimal buildable/packageable skeleton over broad abstractions.",
+        "Keep example transformer generic and template-like unless user later supplies a real target class."
+      ],
+      "compatibility": [
+        "Relocate net.lenni0451.classtransform and org.objectweb.asm in the shadow jar where feasible.",
+        "Support deployment to ja-netfilter sibling plugins/ or plugins-<app>/ directory."
+      ],
+      "security_requirements": [
+        "No secrets or credentials are required for this project skeleton.",
+        "Avoid embedding local absolute paths in source code or published artifacts."
+      ]
+    },
+    "architecture_snapshot": {
+      "key_dirs": {
+        "docs/plan/20260615-ja-netfilter-classtransform-plugin": [
+          "Plan and context envelope for this implementation effort."
+        ],
+        "src/main/java": [
+          "Planned Java sources: PluginEntry and @CTransformer templates."
+        ],
+        "src/main/resources": [
+          "Planned resources or manifest template if needed."
+        ],
+        "build/libs": [
+          "Expected Gradle build output after implementation."
+        ]
+      },
+      "patterns": [
+        "ja-netfilter discovers plugin entry from JANF-Plugin-Entry manifest attribute.",
+        "PluginEntry.init receives Environment and PluginConfig; Environment exposes Instrumentation.",
+        "ClassTransform bootstrap path: new TransformerManager(new BasicClassProvider(pluginClassLoader)) -> addTransformer(concrete class name) -> hookInstrumentation(instrumentation)."
+      ],
+      "key_components": [
+        {
+          "name": "ClassTransformPlugin",
+          "location": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java",
+          "responsibility": [
+            "Implement ja-netfilter PluginEntry.",
+            "Create and retain TransformerManager during init.",
+            "Register concrete @CTransformer classes and hook Instrumentation."
+          ],
+          "confidence": 0.9
+        },
+        {
+          "name": "ExampleTransformer",
+          "location": "src/main/java/settingdust/janet/classtransform/transformer/ExampleTransformer.java",
+          "responsibility": [
+            "Provide a compileable example/template @CTransformer.",
+            "Demonstrate where future concrete transformations should live."
+          ],
+          "confidence": 0.8
+        },
+        {
+          "name": "Gradle build script",
+          "location": "build.gradle",
+          "responsibility": [
+            "Configure Java compilation, dependencies, manifest, shadow jar, and relocation."
+          ],
+          "confidence": 0.9
+        },
+        {
+          "name": "README",
+          "location": "README.md",
+          "responsibility": [
+            "Explain build, deployment, extension and runtime risks."
+          ],
+          "confidence": 0.8
+        }
+      ]
+    },
+    "research_digest": {
+      "relevant_files": [
+        {
+          "path": "docs/plan/20260615-ja-netfilter-classtransform-plugin/plan.yaml",
+          "purpose": ["Executable DAG plan for implementation agents."],
+          "why_relevant": ["Contains task IDs, waves, dependencies, files, and validation commands."],
+          "key_elements": [
+            {
+              "element": "T1-core-gradle-plugin",
+              "type": "pattern",
+              "location": "docs/plan/20260615-ja-netfilter-classtransform-plugin/plan.yaml:tasks",
+              "description": "Implementation task for Gradle skeleton, PluginEntry, @CTransformer, and Shadow config."
+            },
+            {
+              "element": "T2-docs-usage",
+              "type": "pattern",
+              "location": "docs/plan/20260615-ja-netfilter-classtransform-plugin/plan.yaml:tasks",
+              "description": "Documentation task for README usage and deployment instructions."
+            },
+            {
+              "element": "T3-build-package-validation",
+              "type": "pattern",
+              "location": "docs/plan/20260615-ja-netfilter-classtransform-plugin/plan.yaml:tasks",
+              "description": "Validation task for Gradle build, manifest, jar contents, and docs consistency."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 1.0
+        }
+      ],
+      "patterns_found": [
+        {
+          "name": "ja-netfilter manifest plugin entry",
+          "category": "plugin-loading",
+          "confidence": 0.95,
+          "source": "doc",
+          "example_location": ["JANF-Plugin-Entry manifest main attribute"]
+        },
+        {
+          "name": "ClassTransform instrumentation hook",
+          "category": "java-instrumentation",
+          "confidence": 0.9,
+          "source": "doc",
+          "example_location": ["TransformerManager + BasicClassProvider + hookInstrumentation"]
+        },
+        {
+          "name": "Empty ja-netfilter transformers list",
+          "category": "integration-boundary",
+          "confidence": 0.9,
+          "source": "assumption",
+          "example_location": ["PluginEntry.getTransformers()"]
+        }
+      ],
+      "dependencies": {
+        "internal": [
+          "ClassTransformPlugin -> ExampleTransformer concrete class name",
+          "build.gradle -> manifest JANF-Plugin-Entry -> ClassTransformPlugin"
+        ],
+        "external": [
+          "ja-netfilter plugin API",
+          "Lenni0451/ClassTransform",
+          "ASM via ClassTransform",
+          "Gradle Shadow plugin"
+        ]
+      },
+      "gotchas": [
+        {
+          "text": "ja-netfilter loads plugins before registering its own dispatcher transformer; hooking ClassTransform inside init may register earlier than ja-netfilter dispatcher.",
+          "confidence": 0.85
+        },
+        {
+          "text": "BasicClassProvider does not support getAllClasses; wildcard package transformer registration is unsafe for this design.",
+          "confidence": 0.9
+        },
+        {
+          "text": "ClassTransform and ja-netfilter both work through ClassFileTransformer, so already-loaded classes and transformer order must be tested in the target application.",
+          "confidence": 0.85
+        },
+        {
+          "text": "Dependency conflicts are plausible in instrumented JVMs; shadow relocation is part of the minimum package plan.",
+          "confidence": 0.8
+        }
+      ],
+      "domain_context": {
+        "security_considerations": [
+          {
+            "area": "Java agent/plugin runtime",
+            "location": "PluginEntry.init",
+            "concern": "Instrumentation can transform arbitrary classes; keep sample transformer inert/template-like unless user supplies explicit targets."
+          }
+        ],
+        "testing_patterns": {
+          "framework": "Gradle build checks and jar inspection",
+          "coverage_areas": [
+            "Compilation",
+            "shadowJar packaging",
+            "manifest attribute",
+            "relocated dependency paths",
+            "README deployment instructions"
+          ],
+          "test_organization": "Validation commands in plan task T3",
+          "mock_patterns": ["No test fixture required for initial skeleton"]
+        },
+        "error_handling": "Plugin init should fail loudly enough to diagnose ClassTransform bootstrap problems, while README should document runtime verification in a target ja-netfilter setup.",
+        "data_flow": "ja-netfilter plugin loader reads manifest -> instantiates PluginEntry -> calls init(Environment, PluginConfig) -> plugin reads Instrumentation -> TransformerManager registers concrete @CTransformer -> hookInstrumentation adds ClassTransform transformer to JVM instrumentation."
+      },
+      "open_questions": [
+        {
+          "question": "Should plugin metadata use a specific author/version?",
+          "context": "User did not provide fixed values.",
+          "type": "nice_to_know",
+          "affects": ["ClassTransformPlugin metadata", "README"]
+        },
+        {
+          "question": "Which real target class should the sample transformer modify?",
+          "context": "Plan keeps the transformer as a compileable template until user supplies a target.",
+          "type": "nice_to_know",
+          "affects": ["ExampleTransformer"]
+        }
+      ]
+    },
+    "prior_decisions": [
+      {
+        "decision": "Use PluginEntry bootstrap plus ClassTransform TransformerManager.",
+        "rationale": [
+          "Environment exposes Instrumentation during ja-netfilter plugin init.",
+          "ClassTransform supports direct hookInstrumentation with TransformerManager."
+        ],
+        "evidence": ["user task_definition.relevant_context.research_digest"],
+        "confidence": 0.95,
+        "linked_constraints": ["getTransformers empty", "explicit transformer class registration"],
+        "linked_patterns": ["ClassTransform instrumentation hook"]
+      },
+      {
+        "decision": "Return empty list from PluginEntry.getTransformers().",
+        "rationale": [
+          "Avoid mixing ja-netfilter MyTransformer mechanism with ClassTransform transformer dispatch.",
+          "Reduces integration surface for first skeleton."
+        ],
+        "evidence": ["user context_snapshot.prior_decisions"],
+        "confidence": 0.95,
+        "linked_constraints": ["no MyTransformer implementation"],
+        "linked_patterns": ["Empty ja-netfilter transformers list"]
+      },
+      {
+        "decision": "Use Gradle Java plus Shadow packaging with relocation.",
+        "rationale": [
+          "Produces deployable plugin jar.",
+          "Reduces dependency conflicts with ASM/ClassTransform in target JVM."
+        ],
+        "evidence": ["user task_definition.relevant_context.research_digest"],
+        "confidence": 0.85,
+        "linked_constraints": ["compatibility relocation"],
+        "linked_patterns": ["shadow jar dependency isolation"]
+      }
+    ],
+    "reuse_notes": {
+      "do_not_re_read": [
+        "Do not redo broad ja-netfilter/ClassTransform mechanism research unless implementation evidence contradicts this envelope.",
+        "Do not revisit the MyTransformer-vs-ClassTransform decision for this plan."
+      ],
+      "safe_to_assume": [
+        "PluginEntry requires getName(), getAuthor(), optional getVersion()/getDescription(), init(Environment, PluginConfig), and getTransformers().",
+        "JANF-Plugin-Entry manifest attribute identifies the plugin entry class.",
+        "ClassTransform startup uses TransformerManager, BasicClassProvider, concrete addTransformer, and hookInstrumentation."
+      ],
+      "verify_before_use": [
+        "Actual dependency coordinates and versions for ja-netfilter API and ClassTransform in build.gradle.",
+        "Whether Gradle wrapper exists; if not, use installed gradle or create wrapper during implementation.",
+        "Actual project root spelling: E:\\Projects\\ja-net-classtransform versus any previous E:\\Projects\\ja-netclasstransform reference.",
+        "Manifest contents in the generated shadow jar."
+      ]
+    }
+  }
+}
