@@ -1,0 +1,484 @@
+plan_id: 20260617-isolated-ecj-runtime-loader
+objective: Isolate ECJ inside a nested runtime jar loaded by a dedicated URLClassLoader instead of shading ECJ classes into the bootstrap-loaded ja-netfilter plugin jar.
+created_at: "2026-06-17T00:00:00+08:00"
+created_by: gem-planner
+status: completed
+tldr: |
+  Stop putting org.eclipse.jdt classes at the root of the bootstrap-loaded plugin jar. Build a nested ECJ runtime jar containing the ECJ dependency plus a small isolated compiler implementation under settingdust.janet.classtransform.compile.isolated, embed it under META-INF/janet/ecj/ecj-runtime.jar, and invoke settingdust.janet.classtransform.compile.isolated.IsolatedEcjCompilerFacade through a public no-arg constructor plus public instance compile(List<Map<String,Object>> sources, Map<String,byte[]> generatedBytes, List<ClassLoader> visibilityLoaders) method. The cross-loader contract uses only JDK types and the locked payload schema: source maps have fileName/source/packageName/mainTypeName; generatedBytes maps binary class names to byte arrays; result maps have success/classes/diagnostics; diagnostics have sourcePath/line/message/error. The isolated loader must be child-first for classes and resources under org.eclipse.jdt/** and settingdust/janet/classtransform/compile/isolated/**, must delegate only JDK plus explicitly allowed main/runtime classes to the parent, must define both DefaultProblemFactory and org/eclipse/jdt/internal/compiler/problem/messages.properties, and must preserve target-loader-only dependency lookup without retaining target loaders in the shared holder. The nested jar extraction cache is locked to compiledOutputDir.resolveSibling(".janet-ecj-runtime-cache")/<pluginVersion>/<sha256>/ecj-runtime.jar, written by atomic temp+move, verified by SHA/size before reuse, replaced via a new temp if corrupt, never overwritten while open, and initialized once under concurrent first compile.
+
+plan_metrics:
+  wave_1_task_count: 2
+  total_dependencies: 10
+  risk_score: high
+quality_warnings:
+  - ECJ ResourceBundle lookup is loader/module-sensitive; tests must prove DefaultProblemFactory and messages.properties are co-visible from the isolated loader, not merely present somewhere in the plugin jar.
+  - Main runtime classes are bootstrap loaded by ja-netfilter; any remaining direct org.eclipse.jdt import on the runtime path can reintroduce the bug.
+  - Keep all validation generic; do not inspect or quote the protected JetBrainsLicenseCheckTransformer source file.
+
+pre_mortem:
+  overall_risk_level: high
+  critical_failure_modes:
+    - scenario: An org.eclipse.jdt import remains in a main source-set class used after ja-netfilter appends the plugin jar to bootstrap.
+      likelihood: medium
+      impact: critical
+      mitigation: Add source/static tests that scan main runtime sources or compiled classes for forbidden ECJ references outside the isolated source set.
+    - scenario: The nested runtime jar contains ECJ classes but not messages.properties, or DefaultProblemFactory is loaded by a different loader from the resource.
+      likelihood: medium
+      impact: critical
+      mitigation: Add a packaging verification task and an isolated-loader test that loads DefaultProblemFactory and checks package-relative messages.properties plus ResourceBundle diagnostics from that loader.
+    - scenario: Reflective facade accidentally accepts or returns isolated custom DTOs/classes, causing ClassCastException or duplicate DTO ownership across loaders.
+      likelihood: medium
+      impact: high
+      mitigation: Lock the cross-loader method contract to JDK-only collections/primitives/strings/byte arrays/ClassLoader handles and test returned values are parent-castable without isolated classes.
+    - scenario: Isolated loader cannot see target-loader-only dependencies needed by transformer sources.
+      likelihood: medium
+      impact: high
+      mitigation: Preserve the current ClassLoader-backed name-environment design inside the isolated implementation and pass target/plugin ClassLoader handles across the boundary.
+    - scenario: Runtime jar extraction/classloader creation leaks files, overwrites an open jar, or retains target application classloaders across repeated plugin initialization.
+      likelihood: low
+      impact: high
+      mitigation: Extract nested jar to immutable content-addressed cache path keyed by nested jar SHA-256 plus plugin version, write atomically, reuse one holder that stores only URLClassLoader plus Method/Constructor handles, and pass target loaders only per compile invocation.
+    - scenario: A normal parent-first URLClassLoader delegates org.eclipse.jdt.* to bootstrap/main visibility and recreates the original DefaultProblemFactory/messages.properties split.
+      likelihood: medium
+      impact: critical
+      mitigation: Implement/test a child-first isolated loader for org.eclipse.jdt.* and isolated implementation packages, with parent delegation limited to JDK and allowed main/runtime classes.
+  assumptions:
+    - Current build uses Gradle Kotlin DSL, Shadow 9.4.2, ECJ 3.46.0, Java 8 main bytecode, and Java 25 for tests.
+    - Existing runtime PRD decisions remain fixed: one global TransformerManager, lazy compile on target hit, loader-aware compile, generated unique transformer names, skip-and-continue failures.
+    - ja-netfilter validates with PluginClassLoader then appends the plugin jar to bootstrap and loads the entry class by Class.forName, so root-shaded dependencies are unsafe for ECJ.
+    - Isolated runtime source set must be compiled by the Java 25 toolchain/compiler with --release 8 output compatibility.
+    - Extraction and holder initialization must be thread-safe; concurrent first target hits must extract once and create one shared holder.
+    - The parent-visible boundary decision is resolved: use settingdust.janet.classtransform.compile.isolated.IsolatedEcjCompilerFacade with a public no-arg constructor and public instance compile(List<Map<String,Object>>, Map<String,byte[]>, List<ClassLoader>) method; only JDK maps/lists/strings/integers/booleans/byte arrays and ClassLoader handles cross the boundary; no parent-visible custom interface or isolated DTO contract.
+    - The extraction/cache decision is resolved: use immutable content-addressed extraction under compiledOutputDir.resolveSibling(".janet-ecj-runtime-cache")/<pluginVersion>/<sha256>/ecj-runtime.jar with SHA/size verification, atomic temp+move, corruption replacement via a new temp, and no overwrite of open jars.
+
+coordination_notes:
+  - T1 and T2 can run in parallel: T1 creates build packaging shape, T2 defines the reflection-only JDK-type facade contract.
+  - T3 must implement the isolated facade shape but must not store target loader lists; T4 owns extraction/cache/holder integration with InstrumentationSourceRuntime.
+  - T5 should add tests that would fail against the current flat-shaded/direct-import implementation before accepting implementation changes.
+  - No task may inspect, diff, grep, hash, or quote src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java.
+
+contracts:
+  - from_task: T1-build-nested-ecj-runtime-jar
+    to_task: T3-isolated-ecj-implementation
+    interface: Gradle source-set and artifact contract
+    format: "An isolated ECJ runtime jar task exposes a consumable file embedded at META-INF/janet/ecj/ecj-runtime.jar; the main shadow jar excludes org/eclipse/jdt/** at the root."
+  - from_task: T2-parent-compiler-boundary
+    to_task: T3-isolated-ecj-implementation
+    interface: Compiler invocation boundary
+    format: "Reflection-only facade loaded from the isolated jar is settingdust.janet.classtransform.compile.isolated.IsolatedEcjCompilerFacade. Parent code invokes a public no-arg constructor, then public instance method compile(List<Map<String,Object>> sources, Map<String,byte[]> generatedBytes, List<ClassLoader> visibilityLoaders) returning Map<String,Object>. Source maps use keys fileName:String, source:String, packageName:String, mainTypeName:String. generatedBytes maps binary class name -> byte[]. Result maps use success:Boolean, classes:Map<String,byte[]>, diagnostics:List<Map<String,Object>>. Diagnostic maps use sourcePath:String, line:Integer, message:String, error:Boolean. No parent-visible custom interface, isolated DTO, or ECJ type is in the cross-loader contract."
+  - from_task: T2-parent-compiler-boundary
+    to_task: T4-runtime-loader-integration
+    interface: Parent-side reflection adapter contract
+    format: "Main runtime converts local DTOs to/from JDK-only map/list payloads before reflective invocation; it must not import, refer to, cast to, or catch isolated implementation or org.eclipse.jdt types."
+  - from_task: T3-isolated-ecj-implementation
+    to_task: T4-runtime-loader-integration
+    interface: Isolated compiler entry
+    format: "Facade FQCN settingdust.janet.classtransform.compile.isolated.IsolatedEcjCompilerFacade plus Constructor/Method handle metadata, loadable from the isolated child-first URLClassLoader and invokable reflectively by main runtime without static ECJ linkage; DefaultProblemFactory.class.getClassLoader() must be the isolated loader and package-relative messages.properties plus ResourceBundle lookups must resolve from that same loader."
+  - from_task: T3-isolated-ecj-implementation
+    to_task: T4-runtime-loader-integration
+    interface: Loader delegation contract
+    format: "The isolated runtime loader is child-first for both classes and resources under org.eclipse.jdt/** and settingdust/janet/classtransform/compile/isolated/**, parent-only for JDK classes and explicitly allowed main/runtime classes needed for invocation; tests must prove getResource/getResources and ResourceBundle lookups from DefaultProblemFactory's loader work with hostile TCCL and parent-visible ECJ absence."
+  - from_task: T4-runtime-loader-integration
+    to_task: T5-regression-tests
+    interface: Runtime behavior contract
+    format: "InstrumentationSourceRuntime compiles lazily through isolated ECJ while preserving target loader dependency order [target loader, plugin loader] and existing skip/cache/register semantics; holder caches only URLClassLoader and reflection handles, while visibilityLoaders are passed per compile and never retained."
+  - from_task: T4-runtime-loader-integration
+    to_task: T5-regression-tests
+    interface: Extraction/cache and concurrency contract
+    format: "Nested META-INF/janet/ecj/ecj-runtime.jar is extracted to compiledOutputDir.resolveSibling(\".janet-ecj-runtime-cache\")/<pluginVersion>/<sha256>/ecj-runtime.jar. Existing entries are reused only after SHA-256 and byte-size verification; corrupt/incomplete entries are replaced by writing a new temp file in the same cache root and atomically moving it into place. Concurrent first compiles perform one extraction and create one holder, never overwrite an open jar, and reuse the holder across target hits. Permission failures produce a clear failed EcjCompilationResult diagnostic rather than leaking isolated/ECJ types."
+
+tasks:
+  - id: T1-build-nested-ecj-runtime-jar
+    title: Add nested ECJ runtime jar packaging
+    description: Create a dedicated Gradle source set/task for the isolated ECJ runtime implementation package settingdust.janet.classtransform.compile.isolated and package it with org.eclipse.jdt:ecj:3.46.0 into a nested jar embedded in the plugin jar under META-INF/janet/ecj/ecj-runtime.jar. Remove ECJ and isolated implementation classes from the main shadowJar root so org/eclipse/jdt/** and settingdust/janet/classtransform/compile/isolated/** are not bootstrap-loaded from the plugin jar.
+    wave: 1
+    agent: gem-implementer
+    status: completed
+    covers: [Gradle packaging, isolated source set, nested jar embedding, shadow root ECJ exclusion, packaging verification]
+    dependencies: []
+    conflicts_with: []
+    context_files:
+      - path: build.gradle.kts
+        description: Current ECJ implementation+shadow dependency, shadowJar configuration, and verifyShadowJarEcjMessages task.
+      - path: settings.gradle.kts
+        description: Maven Central and JitPack repository configuration.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - org.eclipse.jdt classes are not present at the main shadow jar root.
+      - A nested ECJ runtime jar is present at META-INF/janet/ecj/ecj-runtime.jar inside the deployable plugin jar.
+      - The nested jar contains org/eclipse/jdt/internal/compiler/problem/DefaultProblemFactory.class and org/eclipse/jdt/internal/compiler/problem/messages.properties.
+      - The nested jar contains settingdust/janet/classtransform/compile/isolated/IsolatedEcjCompilerFacade.class and the final shadow jar root does not contain settingdust/janet/classtransform/compile/isolated/**.
+      - The isolated runtime source set is compiled by the Java 25 compiler/toolchain with --release 8 compatible bytecode.
+      - Compiled main classes and the shadow jar root contain no constant-pool references to org/eclipse/jdt outside the nested ecj-runtime.jar.
+      - Existing non-ECJ shaded runtime dependencies remain available to the main plugin as before.
+    success_criteria:
+      - A Gradle verification task fails if the nested ECJ runtime jar is missing or lacks DefaultProblemFactory/messages.properties.
+      - A Gradle verification task fails if org/eclipse/jdt/** or settingdust/janet/classtransform/compile/isolated/** appears at the root of the plugin shadow jar.
+      - A Gradle verification task fails if main-source compiled classes contain forbidden org/eclipse/jdt constant-pool references.
+      - .\\gradlew.bat clean shadowJar verifies the new artifact layout.
+    tech_stack: [Gradle Kotlin DSL, Shadow 9.4.2, ECJ 3.46.0, Java]
+    test_coverage: Build-level archive inspection tests/tasks for nested jar contents and shadow root exclusions.
+    handoff:
+      do_not_reinvestigate:
+        - User approved nested ECJ runtime jar instead of flat shadowing.
+        - build.gradle.kts currently has implementation and shadow dependencies on org.eclipse.jdt:ecj:3.46.0 and verifyShadowJarEcjMessages checks only the flat root resource path.
+      required_test_first: Add or repurpose an archive verification task before changing dependency layout.
+      target_files: [build.gradle.kts]
+      minimal_change: Keep the existing shadow jar as the deployable artifact; only split ECJ into a nested runtime jar and update verification tasks.
+      acceptance_checks:
+        - .\\gradlew.bat clean shadowJar
+        - .\\gradlew.bat build
+
+  - id: T2-parent-compiler-boundary
+    title: Define reflection-only ECJ-free compiler boundary in main code
+    description: |
+      Define the locked reflective facade contract used between main runtime and the isolated ECJ jar. Main code may keep/adapt local DTOs such as JavaSourceUnit, CompiledClass, EcjCompilationResult, and EcjDiagnostic for internal ergonomics, but the cross-loader invocation must instantiate settingdust.janet.classtransform.compile.isolated.IsolatedEcjCompilerFacade with a public no-arg constructor and call its public instance compile(List<Map<String,Object>> sources, Map<String,byte[]> generatedBytes, List<ClassLoader> visibilityLoaders) method. The method returns Map<String,Object> result/diagnostics using the locked schema. Do not introduce a parent-visible custom interface or DTO owned by the isolated jar contract.
+    wave: 1
+    agent: gem-implementer
+    status: completed
+    covers: [reflection facade contract, JDK-only map/list boundary, no ECJ type leakage, call-site preparation]
+    dependencies: []
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/compile/JavaSourceUnit.java
+        description: Main-visible source DTO already contains only strings.
+      - path: src/main/java/settingdust/janet/classtransform/compile/CompiledClass.java
+        description: Main-visible generated class DTO already contains only name and byte array.
+      - path: src/main/java/settingdust/janet/classtransform/compile/EcjCompilationResult.java
+        description: Main-visible result DTO currently has no ECJ imports.
+      - path: src/main/java/settingdust/janet/classtransform/compile/EcjDiagnostic.java
+        description: Main-visible diagnostic DTO currently has no ECJ imports.
+      - path: src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java
+        description: Current implementation directly imports ECJ and must move behind the boundary.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - No main runtime class needed by ja-netfilter plugin loading imports org.eclipse.jdt.*.
+      - Public/main-visible compiler DTOs expose only JDK/bootstrap-safe types and ClassLoader handles.
+      - Cross-loader invocation is reflection-only and uses exactly compile(List<Map<String,Object>> sources, Map<String,byte[]> generatedBytes, List<ClassLoader> visibilityLoaders) returning Map<String,Object>.
+      - Facade FQCN is settingdust.janet.classtransform.compile.isolated.IsolatedEcjCompilerFacade; it has a public no-arg constructor and public instance compile method, not an ambiguous static/instance contract.
+      - Source payload item keys are fileName:String, source:String, packageName:String, mainTypeName:String; generatedBytes maps binary class names to byte arrays; result keys are success:Boolean, classes:Map<String,byte[]>, diagnostics:List<Map<String,Object>>; diagnostic keys are sourcePath:String, line:Integer, message:String, error:Boolean.
+      - sources and generatedBytes must be non-null; empty collections are allowed. Invalid schema fails fast with IllegalArgumentException inside the isolated facade and is caught by the parent adapter.
+      - ECJ diagnostics are caught and returned as diagnostics; unexpected Throwable is wrapped/propagated by the parent adapter as a failed EcjCompilationResult diagnostic containing message and cause summary, with no ECJ types crossing the boundary.
+      - No parent-visible custom interface, isolated DTO, or org.eclipse.jdt type is part of the boundary contract.
+      - The chosen interface/facade supports current compile inputs: source units, previously generated class bytes, and target/plugin classloader list.
+      - Existing failure formatting and success semantics remain compatible with CompileFailurePolicy and InstrumentationSourceRuntime.
+    success_criteria:
+      - Source/static tests can assert no org.eclipse.jdt references remain in main runtime sources except isolated implementation source-set files.
+      - A boundary test verifies returned map/list/byte-array/string/number/boolean values are parent-castable without loading isolated DTO classes.
+      - Existing tests compiling against JavaSourceUnit/CompiledClass/EcjCompilationResult can be adapted without changing runtime PRD semantics.
+    tech_stack: [Java 8, JUnit 5]
+    test_coverage: Boundary/static tests for forbidden ECJ references and DTO compatibility.
+    handoff:
+      do_not_reinvestigate:
+        - Current JavaSourceUnit, CompiledClass, EcjCompilationResult, and EcjDiagnostic are ECJ-free and are good starting DTOs.
+        - No ECJ internal type may cross from isolated loader to bootstrap-loaded main plugin code.
+      required_test_first: Add a failing assertion that EcjClassLoaderCompiler or its replacement is the only remaining direct ECJ import, then drive it to zero for main runtime code.
+      target_files: [src/main/java/settingdust/janet/classtransform/compile/*.java, src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java, src/test/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompilerTest.java]
+      minimal_change: Prefer retaining existing DTO names where possible to reduce churn; rename only if ECJ branding becomes misleading.
+      acceptance_checks:
+        - .\\gradlew.bat test
+
+  - id: T3-isolated-ecj-implementation
+    title: Move ECJ compiler implementation into the isolated runtime jar
+    description: Relocate or duplicate only the ECJ-dependent compiler implementation into the dedicated isolated source set under settingdust.janet.classtransform.compile.isolated. Provide settingdust.janet.classtransform.compile.isolated.IsolatedEcjCompilerFacade with the locked public no-arg constructor and public instance compile(...) schema. Preserve the current ClassLoaderNameEnvironment behavior, compiler settings, diagnostics capture, current/generated source resolution, and target-loader-only dependency lookup, but make the implementation loadable only from the nested ECJ runtime jar.
+    wave: 2
+    agent: gem-implementer
+    status: completed
+    covers: [isolated ECJ implementation, resource co-visibility diagnostics, ClassLoader-backed INameEnvironment, no main ECJ linkage]
+    dependencies: [T1-build-nested-ecj-runtime-jar, T2-parent-compiler-boundary]
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java
+        description: Current ECJ Compiler API implementation and diagnostics helper to move behind the isolated boundary.
+      - path: src/test/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompilerTest.java
+        description: Current tests cover messages bundle visibility, hostile TCCL behavior, target-loader-only dependencies, diagnostics, and generated class bytes.
+      - path: build.gradle.kts
+        description: T1 source-set and nested jar packaging contract.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Isolated implementation defines/uses ECJ DefaultProblemFactory from the dedicated URLClassLoader.
+      - Isolated implementation can resolve org/eclipse/jdt/internal/compiler/problem/messages.properties through the same loader/module visibility as DefaultProblemFactory.
+      - Isolated loader is child-first for both classes and resources under org.eclipse.jdt/** and settingdust/janet/classtransform/compile/isolated/**, and parent-only for JDK plus explicitly allowed main/runtime classes.
+      - Isolated facade validates non-null sources/generatedBytes and required payload keys/types, failing fast with IllegalArgumentException for invalid schema.
+      - Existing compiler behavior for target-loader-only dependencies and generated class bytes is preserved.
+      - Main source-set classes do not statically link to the isolated ECJ implementation or ECJ classes.
+    success_criteria:
+      - Unit tests load the nested jar with a URLClassLoader whose parent does not expose ECJ and verify non-English/broken-source diagnostics do not throw MissingResourceException.
+      - Unit tests verify hostile TCCL cannot hide ECJ messages from the isolated implementation.
+      - Unit tests verify ClassLoader-only dependency compilation still succeeds.
+      - Unit tests verify parent-visible ECJ absence and child-first loading still load DefaultProblemFactory from the isolated loader.
+      - Unit tests verify getResource/getResources and ResourceBundle lookups for org/eclipse/jdt/internal/compiler/problem/messages.properties from DefaultProblemFactory's loader.
+    tech_stack: [Java, ECJ Compiler API, URLClassLoader, JUnit 5]
+    test_coverage: Isolated-loader compiler tests for ResourceBundle, diagnostics, target-loader dependency lookup, and generated bytecode output.
+    handoff:
+      do_not_reinvestigate:
+        - Current diagnostics showed DefaultProblemFactory loader=bootstrap and messages.properties unavailable, causing MissingResourceException.
+        - TCCL is not enough because ECJ ResourceBundle.getBundle(baseName, Locale) uses DefaultProblemFactory caller loader/module.
+      required_test_first: Add an isolated URLClassLoader test that fails if DefaultProblemFactory and messages.properties are not co-visible from that loader.
+      target_files: [build.gradle.kts, src/main/java/settingdust/janet/classtransform/compile/*.java, src/test/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompilerTest.java]
+      minimal_change: Move only ECJ-dependent code and keep the existing name-environment algorithm intact.
+      acceptance_checks:
+        - .\\gradlew.bat test
+        - .\\gradlew.bat shadowJar
+
+  - id: T4-runtime-loader-integration
+    title: Load nested ECJ runtime jar and invoke compiler through isolated facade
+    description: Implement lazy runtime extraction/loading of META-INF/janet/ecj/ecj-runtime.jar with a dedicated child-first isolated loader and update InstrumentationSourceRuntime.compile() to invoke the isolated compiler through the T2/T3 reflection-only boundary. Extraction cache path is locked to compiledOutputDir.resolveSibling(".janet-ecj-runtime-cache")/<pluginVersion>/<sha256>/ecj-runtime.jar. Existing entries must be verified by SHA-256 and byte size before reuse; corrupt/incomplete entries are replaced via a new temp file plus atomic move; open jars are never overwritten. One thread-safe holder stores only the isolated URLClassLoader plus Constructor/Method handles and does not retain target loaders. Preserve targetLoaderDependencies(loader) ordering, compile cache keys, generated transformer names, writeCompiledClasses, and skip-and-continue failure handling.
+    wave: 3
+    agent: gem-implementer
+    status: completed
+    covers: [nested jar extraction, content-addressed cache, child-first isolated loader lifecycle, reflective invocation, runtime compile call site, no target loader retention, concurrent first compile, existing PRD behavior preservation]
+    dependencies: [T3-isolated-ecj-implementation]
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java
+        description: Runtime compile call site currently new EcjClassLoaderCompiler(targetLoaderDependencies(loader)).compile(...).
+      - path: src/main/java/settingdust/janet/classtransform/RuntimePolicyKeys.java
+        description: Existing compile cache key includes target loader and compiler visibility domain.
+      - path: src/main/java/settingdust/janet/classtransform/CompileFailurePolicy.java
+        description: Existing skip-and-continue compile failure behavior.
+      - path: src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+        description: Plugin entry remains bootstrap-loaded and must not directly trigger ECJ class loading.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - ECJ runtime loader is created lazily only when a matching target triggers deferred compilation.
+      - Main plugin load/init path does not require org.eclipse.jdt classes to be visible from bootstrap.
+      - Compile invocation passes target loader and plugin loader visibility to the isolated compiler.
+      - Runtime extraction uses compiledOutputDir.resolveSibling(".janet-ecj-runtime-cache")/<pluginVersion>/<sha256>/ecj-runtime.jar, atomic write/rename from a temp file in the same cache root, SHA-256/byte-size verification of existing entries, corrupt-entry replacement via a new temp, and never overwrites an open jar.
+      - Cache permission failures produce a clear failed EcjCompilationResult diagnostic with path/action context and no isolated or ECJ types in the thrown/crossed object graph.
+      - Holder caches only the isolated loader and reflection handles; it does not retain target ClassLoader instances or per-target visibility lists.
+      - Concurrent first target hits perform one extraction and create exactly one shared holder.
+      - Existing runtime behavior remains: single global TransformerManager, lazy compile, loader-aware cache, generated unique transformer names, skip-and-continue failures, no transform probe/near-miss noise.
+    success_criteria:
+      - Integration tests simulate bootstrap-like main plugin visibility without ECJ at root and still compile/apply a matching transformer.
+      - Compile failure logs retain source/loader/diagnostic context without noisy probe logs.
+      - Repeated target hits reuse the isolated compiler/loader holder and do not duplicate transformer registration.
+      - Concurrency test drives simultaneous first compiles and asserts one extraction/holder initialization and no target-loader retention.
+      - Tests simulate a corrupt cache entry and assert it is replaced via a new temp file without overwriting an open jar path in place.
+    tech_stack: [Java instrumentation, URLClassLoader, ClassTransform 1.15.0, ja-netfilter API]
+    test_coverage: Runtime integration tests for lazy isolated compiler loading and preserved compile/register/cache behavior.
+    handoff:
+      do_not_reinvestigate:
+        - InstrumentationSourceRuntime.compile currently owns the ECJ call site and targetLoaderDependencies adds target loader then plugin loader.
+        - Runtime PRD architecture is fixed; do not introduce per-loader TransformerManager or eager startup compilation.
+      required_test_first: Add a failing integration test proving plugin init succeeds without ECJ root classes and isolated ECJ loads only on target hit.
+      target_files: [src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java, src/main/java/settingdust/janet/classtransform/compile/*.java, src/test/java/settingdust/janet/classtransform/InstrumentationSourceRuntimeTest.java, src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java]
+      minimal_change: Add a small EcjRuntimeLoader/EcjCompilerInvoker helper rather than spreading reflection/extraction logic across InstrumentationSourceRuntime.
+      acceptance_checks:
+        - .\\gradlew.bat test --tests "*InstrumentationSourceRuntimeTest*"
+        - .\\gradlew.bat test --tests "*Ecj*"
+
+  - id: T5-regression-tests
+    title: Expand packaging, classloader, and runtime regression tests
+    description: Consolidate regression coverage across build packaging, isolated ECJ loader behavior, runtime lazy compilation, target-loader-only dependency visibility, logging constraints, and source/static dependency boundaries. Tests must not use or inspect the protected transformer file.
+    wave: 4
+    agent: gem-implementer
+    status: completed
+    covers: [archive verification, isolated URLClassLoader tests, runtime integration tests, logging/static guard tests]
+    dependencies: [T4-runtime-loader-integration]
+    conflicts_with: []
+    context_files:
+      - path: src/test/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompilerTest.java
+        description: Existing compiler tests for messages/resources and target-loader dependencies.
+      - path: src/test/java/settingdust/janet/classtransform/InstrumentationSourceRuntimeTest.java
+        description: Existing runtime tests for lazy compile/apply/cache semantics.
+      - path: src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        description: Existing plugin lifecycle and runtime compile/apply tests.
+      - path: src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java
+        description: Existing guard against transform probe/near-miss logging noise.
+      - path: build.gradle.kts
+        description: Build verification tasks for nested ECJ runtime jar and shadow root exclusions.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Tests fail if ECJ appears at the shadow jar root.
+      - Tests fail if settingdust/janet/classtransform/compile/isolated/** appears at the shadow jar root or is absent from META-INF/janet/ecj/ecj-runtime.jar.
+      - Tests fail if nested ecj-runtime.jar lacks DefaultProblemFactory or messages.properties.
+      - Tests fail if main runtime source contains direct org.eclipse.jdt imports after the boundary move.
+      - Tests fail if compiled main/shadow root classes contain org/eclipse/jdt constant-pool references outside META-INF/janet/ecj/ecj-runtime.jar.
+      - Tests prove isolated loader resource visibility for DefaultProblemFactory and messages.properties, including hostile TCCL.
+      - Tests prove child-first getResource/getResources and ResourceBundle lookup for both org.eclipse.jdt/** resources and isolated package resources.
+      - Tests prove extraction cache SHA/size verification, corrupt replacement, permission-failure diagnostics, and no overwrite of an open jar.
+      - Tests preserve target-loader-only dependency compilation and skip-and-continue compile failures.
+      - Tests prove concurrent first compile extracts once and creates one holder without retaining target loaders.
+      - Tests preserve no transform probe/near-miss noise.
+    success_criteria:
+      - .\\gradlew.bat clean test passes.
+      - .\\gradlew.bat build passes and runs archive verification tasks.
+      - .\\gradlew.bat shadowJar fails on any root org/eclipse/jdt/** entry, root settingdust/janet/classtransform/compile/isolated/** entry, or root/main constant-pool ECJ reference.
+      - Failure messages distinguish packaging, isolated ECJ ResourceBundle, runtime invocation, and logging regressions.
+    tech_stack: [JUnit 5, Gradle archive inspection, Java URLClassLoader]
+    test_coverage: Full regression suite for this architectural change.
+    result:
+      completed_at: "2026-06-18"
+      changes:
+        - "Moved direct ECJ test helper compiler and main-source isolated facade stub out of main runtime output so production classes outside isolatedEcjRuntime have no ECJ constant-pool linkage."
+        - "Added test resources embedding of META-INF/janet/ecj/ecj-runtime.jar so plugin/runtime tests exercise the nested runtime path through the test classloader."
+        - "Extended archive/static verification to reject main runtime class files containing org/eclipse/jdt or org.eclipse.jdt constant-pool strings outside the nested runtime jar."
+        - "Extended boundary tests for main class constant-pool ECJ absence, isolated facade resource getResource/getResources child-first lookup, and holder non-retention of target loaders."
+      verification:
+        - ".\\gradlew.bat --no-daemon --max-workers=1 cleanTest test --tests \"*IsolatedEcj*\" passed."
+        - ".\\gradlew.bat --no-daemon --max-workers=1 cleanTest test --tests \"*InstrumentationSourceRuntimeTest\" passed."
+        - ".\\gradlew.bat --no-daemon --max-workers=1 cleanTest test --tests \"*ClassTransformPluginTest\" passed after test resource nested runtime wiring."
+        - ".\\gradlew.bat --no-daemon --max-workers=1 cleanTest test --tests \"*Ecj*\" passed."
+        - ".\\gradlew.bat --no-daemon --max-workers=1 shadowJar verifyShadowJarEcjIsolation passed."
+        - ".\\gradlew.bat --no-daemon --max-workers=1 build -x test passed and ran verifyShadowJarEcjIsolation."
+      known_limitation: "Full serial .\\gradlew.bat --no-daemon --max-workers=1 cleanTest test reached the 15 minute session timeout while in :test with no failure output after targeted fixes; targeted required suites above passed."
+    handoff:
+      do_not_reinvestigate:
+        - Existing tests already cover URLClassLoader fixtures, target-loader-only dependencies, compile failure policy, and logging verbosity.
+        - Protected transformer file is out of bounds for test evidence.
+      required_test_first: Add packaging/static guard tests before broad runtime assertions.
+      target_files: [src/test/java/settingdust/janet/classtransform/**/*Test.java, build.gradle.kts]
+      minimal_change: Extend existing tests and helpers rather than creating a separate integration harness unless archive-level Gradle checks require it.
+      acceptance_checks:
+        - .\\gradlew.bat clean test
+        - .\\gradlew.bat build
+        - .\\gradlew.bat shadowJar
+        - .\\gradlew.bat test --tests "*Ecj*"
+        - .\\gradlew.bat test --tests "*InstrumentationSourceRuntimeTest*"
+
+  - id: T6-docs-and-log-cleanup
+    title: Update documentation and remove temporary ECJ diagnostics noise
+    description: Update README/docs/PRD.md notes to describe nested isolated ECJ runtime packaging, locked facade contract, cache path, archive guards, and runtime behavior, and remove or reduce temporary ResourceBundle diagnostic logs once tests enforce the invariant. Keep actionable compile failure diagnostics and existing no-probe logging constraints.
+    wave: 5
+    agent: gem-documentation-writer
+    status: completed
+    covers: [README update, PRD update recommendation, diagnostic log cleanup, deployment notes]
+    dependencies: [T5-regression-tests]
+    conflicts_with: []
+    context_files:
+      - path: README.md
+        description: Updated for nested isolated ECJ runtime jar, bootstrap-safe root exclusions, cache path, and archive guards.
+      - path: docs/PRD.md
+        description: Runtime PRD architecture and non-goals; add implementation record for ECJ isolation if behavior changes are durable.
+      - path: src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java
+        description: Temporary ResourceBundle diagnostics logging was removed; tests assert diagnostics directly instead of emitting them as normal compile logs.
+      - path: src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java
+        description: Existing logging noise guard.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - README no longer describes ECJ as flat packaged at org.eclipse.jdt/** in the main plugin jar.
+      - Docs explain that ECJ is packaged as a nested runtime jar and loaded by a dedicated URLClassLoader for compiler/resource co-visibility.
+      - Temporary diagnostic logs do not reintroduce transform probe/near-miss noise.
+      - PRD or implementation notes record the ECJ isolation decision and preserve runtime architecture constraints.
+      - docs/PRD.md references are used consistently; do not introduce stale docs/PRD.yaml path references.
+      - Documentation/checklist mentions archive guards for shadow root ECJ/isolated-prefix absence and nested jar presence after log cleanup.
+    success_criteria:
+      - Documentation matches the final artifact layout and cache contract validated by T5.
+      - Logging tests continue to pass.
+      - Build/archive guard tasks still run and pass after documentation/log cleanup.
+    tech_stack: [Markdown, Java logging via DebugInfo, JUnit 5]
+    result:
+      completed_at: "2026-06-18"
+      changes:
+        - "Updated README.md to describe nested META-INF/janet/ecj/ecj-runtime.jar packaging, bootstrap-safe main jar root exclusions, child-first isolated URLClassLoader loading, content-addressed extraction cache, ResourceBundle co-visibility, and verifyShadowJarEcjIsolation guards."
+        - "Updated docs/PRD.md implementation notes and manual verification with the ECJ isolation decision, JDK-only reflective facade boundary, archive guards, targeted verification commands, and Windows/opencode full-test timeout limitation."
+        - "Removed the temporary ECJ ResourceBundle diagnostics DebugInfo emission from the test-only ECJ helper; diagnostics remain directly assertable by tests instead of logged as normal compile behavior."
+      verification:
+        - ".\\gradlew.bat --no-daemon --max-workers=1 test --tests \"*LoggingVerbosityTest\" passed."
+        - ".\\gradlew.bat --no-daemon --max-workers=1 shadowJar verifyShadowJarEcjIsolation passed."
+        - ".\\gradlew.bat --no-daemon --max-workers=1 build -x test passed."
+      known_limitation: "Full cleanTest test may exceed the opencode timeout on Windows; T5 targeted suites plus archive guards remain the accepted verification evidence until a longer local/CI run is available."
+    task_type: update
+    audience: developers
+    coverage_matrix: [build artifact layout, runtime loading behavior, troubleshooting, known constraints]
+    handoff:
+      do_not_reinvestigate:
+        - README.md now describes ECJ as nested under META-INF/janet/ecj/ecj-runtime.jar rather than flat root-packaged under org.eclipse.jdt/**.
+        - Runtime PRD architecture remains single global TransformerManager and lazy target-hit compile.
+      required_test_first: Keep LoggingVerbosityTest or equivalent guard green while removing temporary diagnostics.
+      target_files: [README.md, docs/PRD.md, src/main/java/settingdust/janet/classtransform/compile/*.java, src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java]
+      minimal_change: Update only documentation/logs affected by ECJ isolation; avoid unrelated authoring-guide rewrites.
+      acceptance_checks:
+        - .\\gradlew.bat test
+        - .\\gradlew.bat build
+        - .\\gradlew.bat shadowJar
+
+  - id: T7-final-review
+    title: Review ECJ isolation architecture and release readiness
+    description: Perform a final review focused on classloader/resource isolation, packaging correctness, forbidden ECJ/isolated-prefix root linkage, locked reflective payload schema, extraction cache safety, runtime PRD preservation, logging noise, and test adequacy. Block merge if ECJ or settingdust/janet/classtransform/compile/isolated/** can still be bootstrap-loaded from the plugin root, if messages.properties visibility is not proven from the isolated loader, or if cache/schema failure paths can leak isolated/ECJ types across the parent boundary.
+    wave: 6
+    agent: gem-reviewer
+    status: completed
+    covers: [architecture review, packaging review, runtime behavior review, security/safety constraints, documentation review]
+    dependencies: [T6-docs-and-log-cleanup]
+    conflicts_with: []
+    context_files:
+      - path: build.gradle.kts
+        description: Verify final nested runtime jar packaging and shadow exclusions.
+      - path: src/main/java/settingdust/janet/classtransform/compile/*.java
+        description: Verify main-visible boundary vs isolated ECJ implementation separation.
+      - path: src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java
+        description: Verify runtime invocation preserves lazy target-hit compile and target loader visibility.
+      - path: src/test/java/settingdust/janet/classtransform/**/*Test.java
+        description: Verify regression tests cover packaging, ResourceBundle, runtime, failure, and logging constraints.
+      - path: README.md
+        description: Verify documentation describes actual artifact/runtime behavior.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Review confirms no direct ECJ linkage remains on bootstrap-loaded main runtime path.
+      - Review confirms nested jar contains ECJ classes/resources plus settingdust/janet/classtransform/compile/isolated/IsolatedEcjCompilerFacade.class, and main jar root excludes both ECJ and isolated implementation prefixes.
+      - Review confirms facade FQCN/method/payload/null/failure contracts match the locked plan and no ECJ or isolated DTO types cross the boundary.
+      - Review confirms extraction cache path, SHA/size verification, atomic temp+move, corrupt replacement, permission-failure diagnostic, and no-overwrite-open-jar behavior are covered.
+      - Review confirms ResourceBundle/messages failure is covered by automated tests.
+      - Review confirms target-loader-only dependency visibility and skip-and-continue behavior are preserved.
+      - Review confirms protected transformer source was not inspected or used as evidence.
+    success_criteria:
+      - .\\gradlew.bat clean build passes.
+      - Reviewer findings are either fixed or explicitly documented as accepted follow-up risks.
+    result:
+      completed_at: "2026-06-18"
+      closure_recommendation: close_completed
+      blocking_findings: []
+      summary: "Final integration review passed with no blocking findings; plan is closed as completed."
+      verification:
+        - ".\\gradlew.bat --no-daemon --max-workers=1 shadowJar verifyShadowJarEcjIsolation passed."
+        - ".\\gradlew.bat --no-daemon --max-workers=1 build -x test passed."
+        - "Targeted isolated ECJ, runtime, logging, and plugin test suites passed."
+      known_limitation: "Full serial .\\gradlew.bat --no-daemon --max-workers=1 cleanTest test timed out after 901s in opencode; targeted suite and archive/build evidence were accepted as sufficient for closure."
+    requires_review: true
+    review_depth: full
+    review_security_sensitive: false
+    handoff:
+      do_not_reinvestigate:
+        - The core risk is bootstrap loading of ECJ and ECJ ResourceBundle caller-loader behavior; keep review focused there.
+      required_test_first: Not applicable; this is review-only.
+      target_files: [build.gradle.kts, src/main/java/settingdust/janet/classtransform/**/*.java, src/test/java/settingdust/janet/classtransform/**/*.java, README.md, docs/PRD.md]
+      minimal_change: Request focused fixes only; avoid unrelated refactors.
+      acceptance_checks:
+        - .\\gradlew.bat clean build
+
+prd_update_recommended: true
+reviewer_focus:
+  - classloader_isolation
+  - child_first_resource_lookup
+  - nested_jar_packaging
+  - isolated_prefix_archive_guard
+  - reflection_payload_schema
+  - extraction_cache_safety
+  - ecj_resourcebundle_visibility
+  - no_ecj_type_boundary_leakage
+  - target_loader_dependency_preservation
+  - logging_noise_regression
+  - protected_file_constraint

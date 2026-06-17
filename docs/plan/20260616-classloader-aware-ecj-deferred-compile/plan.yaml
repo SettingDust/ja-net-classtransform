@@ -1,0 +1,303 @@
+plan_id: 20260616-classloader-aware-ecj-deferred-compile
+objective: Create classloader-aware ECJ deferred compilation for the ja-netfilter ClassTransform plugin.
+created_at: "2026-06-16T00:00:00+08:00"
+created_by: gem-planner
+status: completed
+tldr: |
+  Replace startup BatchCompiler compilation with an ECJ Compiler API adapter that resolves binary dependencies from a target ClassLoader. Keep Java source authoring as the primary UX, preserve precompiled .class discovery as fallback, and defer source compilation/registration until target class name plus target ClassLoader are known.
+
+plan_metrics:
+  wave_1_task_count: 2
+  total_dependencies: 10
+  risk_score: medium
+quality_warnings:
+  - ECJ internal Compiler API and INameEnvironment are less stable than BatchCompiler; isolate them behind a small adapter.
+  - Keep the plan generic and avoid target-specific unsafe guidance.
+
+open_questions:
+  - question: Can ClassTransform bind deferred compilation to the actual target ClassLoader without replacing the global TransformerManager?
+    context: "T3 includes an explicit fallback/decision gate: first try direct manager/provider binding; if unsupported, implement a custom ClassFileTransformer bridge; if neither path is viable, stop and mark needs_replan."
+    type: research
+    affects: [T3-deferred-runtime-integration]
+
+pre_mortem:
+  overall_risk_level: medium
+  critical_failure_modes:
+    - scenario: ECJ cannot resolve PluginClassLoader-owned classes because lookup only sees JVM/system classpath.
+      likelihood: medium
+      impact: critical
+      mitigation: Implement ClassLoader.getResource("pkg/Class.class") binary lookup and test with an isolated URLClassLoader fixture.
+    - scenario: Startup still compiles Java sources too early.
+      likelihood: medium
+      impact: high
+      mitigation: Split startup scan/hook from deferred compile/register work.
+    - scenario: ClassLoader caches leak target loaders.
+      likelihood: medium
+      impact: high
+      mitigation: Use weak/cleanup-aware cache ownership and add repeated-loader tests.
+    - scenario: Target discovery depends on class literals before compilation.
+      likelihood: high
+      impact: high
+      mitigation: Metadata MVP requires string target declarations before T3; class-literal declarations are optional only when source scanning can resolve them safely.
+  assumptions:
+    - Java source transformer authoring remains the primary workflow.
+    - Precompiled .class scanning under the configured transformer directory remains supported.
+    - Validation uses Gradle/JUnit with JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current.
+
+tasks:
+  - id: T1-ecj-classloader-compiler
+    title: Build classloader-aware ECJ compiler service
+    description: Create an isolated ECJ internal Compiler API adapter with a custom INameEnvironment backed by the plugin loader and target ClassLoader. Capture diagnostics and bytecode output without relying on BatchCompiler -classpath for the new path.
+    wave: 1
+    agent: gem-implementer
+    status: completed
+    covers: [ECJ Compiler API adapter, ClassLoader-aware INameEnvironment, diagnostics, bytecode output]
+    dependencies: []
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+        description: Current BatchCompiler path and classpath builder.
+      - path: build.gradle.kts
+        description: ECJ dependency and runtime/test toolchain configuration.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - ECJ resolves classes/resources available only through supplied ClassLoader lookup.
+      - Diagnostics keep source path, line, and message detail.
+      - Adapter is unit-testable without ja-netfilter instrumentation.
+    success_criteria:
+      - Add a failing ClassLoader-only dependency compilation test first.
+      - No public API asks users to list IDEA/plugin jar paths manually.
+      - Gradle test task still passes.
+    tech_stack: [Java 8 source compatibility, ECJ 3.32.0, Gradle Kotlin DSL, JUnit 5]
+    test_coverage: Unit tests for binary lookup, package lookup, output capture, and diagnostics.
+    completion_evidence:
+      - ECJ compiler adapter and ClassLoader-backed lookup exist under src/main/java/settingdust/janet/classtransform/compile.
+      - Unit coverage includes ClassLoader-only dependency resolution, diagnostics, output capture, and package lookup.
+    handoff:
+      do_not_reinvestigate:
+        - User approved ECJ Compiler API + custom ClassLoader-aware INameEnvironment over BatchCompiler -classpath.
+        - PluginClassLoader classes cannot be exhaustively represented as explicit filesystem classpath entries.
+      required_test_first: Add a failing ClassLoader-only dependency compilation test.
+      target_files: [src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java, src/main/java/settingdust/janet/classtransform/compile/*.java, src/test/java/settingdust/janet/classtransform/*Test.java]
+      minimal_change: Extract compiler-specific helpers into a compile package; leave lifecycle changes for T3.
+      acceptance_checks: [JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current .\\gradlew.bat test]
+
+  - id: T2-source-metadata-index
+    title: Add source-level transformer metadata index
+    description: Scan configured/runtime transformer Java sources and implement the metadata scanner contract before runtime integration. Metadata MVP must support string target declarations first, including @CTransformer(name = "example.Target") and/or supported translated string metadata; class-literal target declarations may remain supported only when source scanning can resolve them safely.
+    wave: 1
+    agent: gem-implementer
+    status: completed
+    covers: [source metadata scanner contract, string target declarations, target-name index, unsupported metadata diagnostics, source-set enumeration]
+    dependencies: []
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+        description: readTransformerSources/readJavaSources/prepareTransformerDirectory startup logic.
+      - path: src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        description: Current tests cover recursive src/transformers/java enumeration and runtime compile/apply behavior.
+      - path: src/transformers/java/**/*.java
+        description: Existing source transformer compatibility cases; target discovery must not depend on class literals alone.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Preserve recursive src/transformers/java/**/*.java enumeration.
+      - Do not use ACTUAL_TRANSFORMER_SOURCE_SET_FILE or a hardcoded target class constant.
+      - Source metadata identifies target class names without loading target classes.
+      - Metadata MVP accepts string target declarations first, including @CTransformer(name = "example.Target") and/or supported translated string metadata.
+      - Class-literal target declarations are optional for deferred compile MVP and may be supported only when source scanning can resolve them safely without target class loading.
+      - Implement and test the scanner contract, unsupported-metadata diagnostics, and deterministic output before T3 starts.
+    success_criteria:
+      - Add tests for string metadata extraction, unsupported metadata diagnostics, and deterministic ordering.
+      - Scanner never executes transformer source code.
+    tech_stack: [Java, JUnit 5]
+    test_coverage: Recursive enumeration, target-name parsing, unsupported metadata diagnostics, deterministic ordering.
+    completion_evidence:
+      - Source metadata scanner and index exist under src/main/java/settingdust/janet/classtransform/metadata.
+      - Unit coverage includes string target metadata, unsupported class-literal diagnostics, recursive enumeration, and deterministic ordering.
+    handoff:
+      do_not_reinvestigate:
+        - The user explicitly prohibited hardcoded target constants and ACTUAL_TRANSFORMER_SOURCE_SET_FILE.
+        - Class literals are risky before target ClassLoader context exists.
+      required_test_first: Add tests for recursive enumeration, @CTransformer(name = "example.Target")/translated string metadata extraction, unsupported metadata diagnostics, and deterministic ordering.
+      target_files: [src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java, src/main/java/settingdust/janet/classtransform/metadata/*.java, src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java, src/transformers/java/**/*.java]
+      minimal_change: Use a lightweight scanner/parser unless tests show that is unsafe.
+      acceptance_checks: [JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current .\\gradlew.bat test]
+
+  - id: T3-deferred-runtime-integration
+    title: Integrate deferred compile and registration into plugin lifecycle
+    description: |
+      Split startup scanning from runtime compilation so init prepares the completed T2 metadata contract and hooks instrumentation, while source transformers compile and register only when target class name and ClassLoader are known. Include a ClassTransform binding decision gate: use direct per-loader TransformerManager/ClassProvider binding if supported; otherwise fall back to a custom ClassFileTransformer bridge that receives (loader, className, bytes), compiles matching transformers with that loader, applies them through a scoped TransformerManager/raw bytecode path, and documents the limitation. If neither path is viable, stop and mark needs_replan.
+    wave: 2
+    agent: gem-implementer
+    status: completed
+    covers: [plugin lifecycle split, deferred compile trigger, TransformerManager/ClassProvider integration, cache cleanup, precompiled fallback]
+    dependencies: [T1-ecj-classloader-compiler, T2-source-metadata-index]
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+        description: init currently compiles/registers before hookInstrumentation.
+      - path: README.md
+        description: Runtime discovery docs currently describe startup BatchCompiler behavior.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Plugin init no longer requires target-only classes to be resolvable up front.
+      - Runtime integration consumes the completed T2 metadata scanner contract; T3 must not start until T2 string metadata tests pass.
+      - Deferred compile receives the actual target ClassLoader and uses the T1 compiler environment.
+      - Precompiled .class discovery remains usable.
+      - Loader-specific caches do not keep unbounded strong references.
+      - Wave 2 decision gate records whether direct ClassTransform per-loader manager/provider binding is supported; if unsupported, implement the custom ClassFileTransformer bridge fallback or mark needs_replan if no clean bridge/raw-bytecode path is viable.
+    success_criteria:
+      - Tests prove source compilation happens only after target load context exists.
+      - Repeated loads do not duplicate unsafe registration or bleed caches across loaders.
+      - Tests cover direct binding or fallback bridge behavior with generic example.Target/example.TargetTransformer fixtures.
+      - getTransformers() remains empty.
+    tech_stack: [Java instrumentation, ClassTransform 1.15.0, ECJ 3.32.0, JUnit 5]
+    test_coverage: Integration-style tests with isolated ClassLoader fixtures.
+    handoff:
+      do_not_reinvestigate:
+        - Existing init calls prepareTransformerDirectory, discoverTransformerClassNames, addTransformer, then hookInstrumentation.
+        - The lifecycle goal is scan/hook at startup, compile/register lazily later.
+        - T2 defines the accepted metadata MVP; do not reopen metadata format selection during T3 unless tests fail.
+      required_test_first: Add a failing lifecycle test with a transformer source referencing a target-only class.
+      target_files: [src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java, src/main/java/settingdust/janet/classtransform/compile/*.java, src/main/java/settingdust/janet/classtransform/metadata/*.java, src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java]
+      minimal_change: Keep public plugin shape stable; prefer direct ClassTransform manager/provider binding if viable, otherwise add the smallest ClassFileTransformer bridge that scopes compilation/application by loader and class name.
+      acceptance_checks: [JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current .\\gradlew.bat test]
+
+  - id: T4-regression-and-edge-tests
+    title: Expand regression and edge-case test coverage
+    description: Add targeted tests for deferred compilation, loader-specific dependency resolution, ECJ diagnostics, precompiled fallback, cache isolation, and the T3 direct-binding or bridge fallback path using generic fixtures.
+    wave: 3
+    agent: gem-implementer
+    status: completed
+    covers: [regression suite, edge-case loader/cache behavior, build validation]
+    dependencies: [T3-deferred-runtime-integration]
+    conflicts_with: []
+    context_files:
+      - path: src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        description: Current JUnit 5 home for discovery and runtime source compile/apply tests.
+      - path: build.gradle.kts
+        description: Test launcher uses Java 25 while main source compatibility is Java 8.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Tests preserve recursive src/transformers/java enumeration and fallback .class discovery.
+      - Tests validate classloader-aware compilation without explicit IDEA/plugin classpath strings.
+      - Tests validate inner-class skipping in the fallback path.
+      - Tests use generic target names such as example.Target and example.TargetTransformer or describe existing source transformer compatibility cases without target-specific unsafe examples.
+    success_criteria:
+      - JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current .\\gradlew.bat clean test passes.
+      - Failure messages identify whether metadata scanning, ECJ resolution, lifecycle, or registration failed.
+    tech_stack: [JUnit 5, Gradle, ClassTransform test utilities]
+    test_coverage: Consolidated regression coverage for all implementation tasks.
+    handoff:
+      do_not_reinvestigate:
+        - Current tests already cover top-level class file discovery and runtime source compile/apply behavior.
+      required_test_first: Add or adjust tests before final cleanup in this wave.
+      target_files: [src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java, src/test/java/settingdust/janet/classtransform/**/*Test.java, src/test/resources/**]
+      minimal_change: Prefer helper fixtures over broad test framework rewrites.
+      acceptance_checks: [JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current .\\gradlew.bat clean test]
+
+  - id: T5-docs-runtime-authoring-update
+    title: Update runtime authoring and deployment documentation
+    description: Update README to explain Java-source authoring, deferred classloader-aware compilation, string target metadata, precompiled .class fallback, diagnostics, and runtime risks.
+    wave: 4
+    agent: gem-documentation-writer
+    status: completed
+    covers: [README update, migration notes, runtime risks]
+    dependencies: [T3-deferred-runtime-integration, T4-regression-and-edge-tests]
+    conflicts_with: []
+    context_files:
+      - path: README.md
+        description: Current docs describe BatchCompiler runtime source compilation and need revision.
+      - path: build.gradle.kts
+        description: Documents ECJ dependency and source-set behavior.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Docs state Java source authoring is primary UX and precompiled .class deployment remains supported.
+      - Docs explain runtime compilation is deferred until target ClassLoader context is available.
+      - Docs advise string target metadata where target types may not exist at startup.
+      - Docs avoid unsafe target-specific guidance.
+    success_criteria:
+      - README no longer presents startup BatchCompiler as the primary mechanism.
+      - Documentation examples are generic and align with tests.
+    task_type: update
+    audience: developers
+    coverage_matrix: [Java source authoring workflow, deferred compile lifecycle, metadata guidance, precompiled fallback, diagnostics and risks]
+    handoff:
+      do_not_reinvestigate:
+        - Current README runtime discovery section is the likely update area.
+      required_test_first: Not applicable; docs follow implemented behavior.
+      target_files: [README.md]
+      minimal_change: Update existing sections instead of rewriting the whole README.
+      acceptance_checks: [Confirm docs match implemented config keys and test fixtures]
+
+  - id: T6-architecture-review
+    title: Review deferred compiler architecture and security boundaries
+    description: Perform a focused review of the compiler and lifecycle changes, emphasizing ECJ API isolation, package resolution correctness, cache leak risk, generic framework boundaries, and test adequacy.
+    wave: 5
+    agent: gem-reviewer
+    status: completed
+    covers: [architecture review, security boundary review, test coverage review, documentation consistency]
+    dependencies: [T1-ecj-classloader-compiler, T2-source-metadata-index, T3-deferred-runtime-integration, T4-regression-and-edge-tests, T5-docs-runtime-authoring-update]
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+        description: Main integration point and lifecycle risk area.
+      - path: src/main/java/settingdust/janet/classtransform/compile/*.java
+        description: Expected ECJ Compiler API and INameEnvironment implementation area.
+      - path: src/main/java/settingdust/janet/classtransform/metadata/*.java
+        description: Expected source metadata scanning area.
+      - path: src/test/java/settingdust/janet/classtransform/**/*.java
+        description: Regression and integration tests.
+      - path: README.md
+        description: Runtime authoring documentation.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Review confirms no explicit user-specified IDEA/plugin jar classpath is required.
+      - Review confirms no unsafe hardcoded target constants or single-file source-set shortcuts were introduced.
+      - Review confirms ClassLoader cache ownership avoids obvious leaks.
+      - Review confirms docs and tests describe generic transformer framework behavior only.
+    success_criteria:
+      - Reviewer reports approve or concrete blocking findings with file/line references.
+      - All implementation tasks have been run or explicitly justified if skipped.
+    completion_evidence:
+      - Review confirmed startup metadata scan plus deferred target-loader ECJ compilation architecture.
+      - Review confirmed no production javax.tools, ToolProvider, or BatchCompiler dependency remains.
+      - Review confirmed default compile output is transformers/.compiled and no startup delete path remains.
+      - JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current .\\gradlew.bat build passed.
+    requires_review: true
+    review_depth: full
+    review_security_sensitive: true
+    handoff:
+      do_not_reinvestigate:
+        - Approved direction is ECJ Compiler API + ClassLoader-aware INameEnvironment + deferred compile.
+      required_test_first: Not applicable to review.
+      target_files: [src/main/java/settingdust/janet/classtransform/**/*.java, src/test/java/settingdust/janet/classtransform/**/*.java, README.md, build.gradle.kts]
+      minimal_change: Review only; do not implement fixes in this task.
+      acceptance_checks: [Inspect test results for JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current .\\gradlew.bat clean test]
+
+reviewer_focus:
+  - ECJ INameEnvironment package/binary lookup correctness
+  - Deferred lifecycle avoids startup target class resolution
+  - Weak/cleanup-aware ClassLoader cache behavior
+  - Source metadata scanner avoids class literal chicken/egg
+  - Source-set enumeration constraints preserved
+  - Generic framework safety and documentation boundaries
+prd_update_recommended: false

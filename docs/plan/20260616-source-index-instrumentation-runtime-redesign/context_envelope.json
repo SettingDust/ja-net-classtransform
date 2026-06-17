@@ -1,0 +1,769 @@
+{
+  "context_envelope": {
+    "meta": {
+      "plan_id": "20260616-source-index-instrumentation-runtime-redesign",
+      "created_at": "2026-06-16T00:00:00+08:00",
+      "last_updated": "2026-06-16T17:00:00+08:00",
+      "version": 4,
+      "source": [
+        "user_request",
+        "context_snapshot",
+        "intellij_index_mcp",
+        "reviewer_critic_replan"
+      ]
+    },
+    "scope": {
+      "purpose": [
+        "Reusable implementation context for redesigning runtime transformer source index and instrumentation-aware provider architecture.",
+        "Caches IntelliJ Index MCP semantic findings so future agents avoid re-discovering current runtime, compiler, metadata, test, and library contracts."
+      ],
+      "applies_to": [
+        "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java",
+        "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java",
+        "src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java",
+        "src/main/java/settingdust/janet/classtransform/metadata/*",
+        "src/test/java/settingdust/janet/classtransform/*Runtime*Test.java",
+        "src/test/java/settingdust/janet/classtransform/*Provider*Test.java",
+        "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java",
+        "src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java"
+      ],
+      "non_goals": [
+        "Do not implement code during this planning task.",
+        "Do not delete, move, or edit src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java; verify protection only by changed-file-list/status absence, never by reading, diffing, grepping, or inspecting its content.",
+        "Do not preserve DeferredTransformerRuntime as the central architecture; any temporary package-private compatibility shim must contain no logic and be removed before final validation.",
+        "Do not add repository-content censorship tests or broad debug-noise assertions."
+      ]
+    },
+    "tech_stack": [
+      {
+        "name": "Java",
+        "version": "Main sources target Java 8 bytecode; compileJava uses JDK 25 with --release 8",
+        "usage_context": "Plugin/runtime/compiler/metadata implementation",
+        "config_files": ["build.gradle.kts"]
+      },
+      {
+        "name": "Transformer source set Java",
+        "version": "compileTransformersJava uses JDK 25 with --release 21",
+        "usage_context": "User transformer sources under src/transformers/java copied into packaged transformer output",
+        "config_files": ["build.gradle.kts"]
+      },
+      {
+        "name": "ClassTransform",
+        "version": "1.15.0",
+        "usage_context": "TransformerManager, IClassProvider, mixins translator, optional additional providers",
+        "config_files": ["build.gradle.kts"]
+      },
+      {
+        "name": "ja-netfilter",
+        "version": "2025.3.0",
+        "usage_context": "PluginEntry Environment supplies java.lang.instrument.Instrumentation",
+        "config_files": ["build.gradle.kts"]
+      },
+      {
+        "name": "ECJ",
+        "version": "3.46.0",
+        "usage_context": "Deferred runtime Java transformer compilation from source text",
+        "config_files": ["build.gradle.kts"]
+      },
+      {
+        "name": "JUnit Jupiter",
+        "version": "5.10.2 BOM",
+        "usage_context": "Runtime/provider/compiler/plugin tests",
+        "config_files": ["build.gradle.kts"]
+      }
+    ],
+    "conventions": [
+      "Use IntelliJ Index MCP semantic tools for definitions/references/structure before implementation or refactoring.",
+      "Read file structure before focused source reads for project Java files.",
+      "Production logs use com.janetfilter.core.commons.DebugInfo and should stay bounded to recognized transformers, ECJ compile events, runtime registration by target, transform-applied events, and errors.",
+      "Class names are normalized from slash-form JVM callback names to dot-form provider/metadata names.",
+      "Tests use ECJ-compiled in-memory byte arrays and URLClassLoader/InMemoryClassLoader helpers instead of a real agent."
+    ],
+    "constraints": {
+      "hard": [
+        "Must use IntelliJ Index MCP semantic evidence; planning call confirmed isDumbMode=false and isIndexing=false.",
+        "Must redesign away from DeferredTransformerRuntime as the central abstraction.",
+        "Must directly manage observed classloaders, in-flight class bytes, source index, source hashes/cache, ECJ deferred compile, metadata target mapping, transformer registration, and transformer application.",
+        "Must preserve target-loader-aware ECJ compilation with target loader plus plugin loader.",
+        "B1 resolved contract: SourceIndexManager must maintain an immutable monotonic-versioned SourceIndexSnapshot containing source files, source hashes, metadata fingerprints, target->source mappings, and diagnostics.",
+        "B1 resolved contract: SourceIndexManager.refreshIfChanged() serializes scan+publish with one refresh lock; only one refresh scan/publish runs at a time, and later callers reuse current snapshot/result or rescan after the lock so old scan results cannot publish over newer snapshots.",
+        "B1 resolved contract: SourceIndexRefreshResult shape is snapshot, changed, previousVersion, newVersion, affectedSources, addedSources, removedSources, changedSources, affectedOldTargets, affectedNewTargets, affectedTargets, diagnosticsChanged.",
+        "B1 resolved contract: InstrumentationSourceRuntime must call SourceIndexManager.refreshIfChanged() before every transform findByTarget; changed sourceRoot listing/attributes/hash/metadata must be reflected by the published SourceIndexRefreshResult before matching.",
+        "B1 resolved contract: refreshIfChanged() must discover added sources, deleted sources, transformer class rename, target add/remove/retarget, and invalid metadata; source hash/metadata fingerprint remain correctness keys even if cheap file attributes are used as prefilter.",
+        "B2 resolved contract: SourceIndexManager stays pure source-index and must not know loader contexts; it publishes only snapshot/change-set results.",
+        "B2 resolved contract: InstrumentationSourceRuntime passes SourceIndexRefreshResult/version to relevant LoaderTransformContext(s) before copying any manager snapshot for transform.",
+        "B2 resolved contract: each LoaderTransformContext runs reconcile(refreshResult, loader) under its context lock before transform snapshot copy; reconcile invalidates compile cache/canonical registry for affected sources/targets and rebuilds TransformerManager when applied snapshotVersion is older or affectedTargets intersects its canonical registry/target.",
+        "B2 resolved contract: the context lock or equivalent read/write lock covers TransformerManager.transform by default unless ClassTransform thread-safety is proven with source evidence and concurrency tests.",
+        "B2 resolved contract: RuntimeClassProvider in-flight bytes and current target loader are ThreadLocal stack scopes, not global/shared fields; enter/exit is finally-safe and supports nested transforms.",
+        "B2 resolved contract: RuntimeClassProvider.getAllClasses must de-duplicate by dot name, give compiledOutputDir priority, skip sourceRoot entries that are same path as or under compiledOutputDir, and must not enumerate observed loaders.",
+        "T3 production implementation may start only after T2 explicitly validates B1 and B2 contract gates as passed.",
+        "LoaderTransformContext must not strongly retain the weak-key ClassLoader; pass loader per operation or store only WeakReference/string identity diagnostics.",
+        "Source index invalidation must handle metadata/target mapping changes by rescanning affected source(s), updating target->source map before matching/cache reuse, and keying cache by transformer class + sorted targets + source hash + diagnostic state.",
+        "TransformerManager stale-state policy is rebuild per-loader manager from canonical current transformer registry on relevant source/metadata changes; incremental re-register is not the correctness path unless replacement semantics are proven.",
+        "Observed loader boundary: in-flight current bytes first, explicit current target loader + plugin loader for ECJ/class lookup, weak observed loaders fallback only, and no observed-loader enumeration in getAllClasses.",
+        "RuntimeClassProvider responsibilities are limited to byte resolution, scoped in-flight bytes, and weak observed loader registry; it must not own hashing, compilation, registration, or TransformerManager lifecycle.",
+        "Must not edit src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java; protection checks must be changed-file-list/status only and must not inspect file content."
+      ],
+      "soft": [
+        "Prefer extracting existing scanner/compiler behavior over rewriting them.",
+        "Prefer one domain-specific RuntimeClassProvider with explicit resolution order over DelegatingClassProvider chain composition.",
+        "Keep new runtime classes package-private unless an external API need appears."
+      ],
+      "compatibility": [
+        "ClassTransform TransformerManager requires an IClassProvider; the redesign keeps this boundary.",
+        "IClassProvider uses dot-form class names and getAllClasses must return a mutable map.",
+        "Official InstrumentationClassProvider exists but is insufficient alone because it cannot expose classfileBuffer and getAllClasses throws UnsupportedOperationException."
+      ],
+      "security_requirements": [
+        "Use weak references/WeakHashMap-backed structures for observed classloaders and per-loader contexts to avoid classloader leaks; registry values must not strongly retain weak keys."
+      ]
+    },
+    "architecture_snapshot": {
+      "key_dirs": {
+        "src/main/java/settingdust/janet/classtransform": [
+          "Plugin entry and current deferred runtime architecture. Proposed location for InstrumentationSourceRuntime, SourceIndexManager, RuntimeClassProvider, LoaderTransformContext."
+        ],
+        "src/main/java/settingdust/janet/classtransform/compile": [
+          "ECJ compiler and compile result/source-unit helpers."
+        ],
+        "src/main/java/settingdust/janet/classtransform/metadata": [
+          "Source metadata scanner/index/diagnostics used to map transformer Java source to target class names."
+        ],
+        "src/test/java/settingdust/janet/classtransform": [
+          "Runtime, provider, plugin, compiler, metadata, and logging tests."
+        ],
+        "src/transformers/java": [
+          "User/runtime transformer sources; lermitage/JetBrainsLicenseCheckTransformer.java is explicitly protected."
+        ]
+      },
+      "patterns": [
+        "Current ClassTransformPlugin.init resolves sourceRoot/compiledOutputDir, scans source metadata, constructs DeferredTransformerRuntime, and installs it with Instrumentation.",
+        "Current DeferredTransformerRuntime compiles Java transformer sources lazily when a matching target class is transformed.",
+        "Current per-loader context owns a TransformerManager and compiledClassBytes map.",
+        "Revised SourceIndexManager owns immutable monotonic-versioned SourceIndexSnapshot and refreshIfChanged() runs before every transform findByTarget to discover new/deleted/retargeted/invalid sources before matching.",
+        "Revised refresh publication strategy uses a single SourceIndexManager refresh lock around scan+publish; later callers reuse the current result or rescan after the lock so old scans cannot overwrite newer snapshots.",
+        "Revised SourceIndexRefreshResult includes snapshot, changed, previousVersion, newVersion, affectedSources, addedSources, removedSources, changedSources, affectedOldTargets, affectedNewTargets, affectedTargets, and diagnosticsChanged.",
+        "Revised reconcile strategy keeps SourceIndexManager pure source-index; InstrumentationSourceRuntime passes refresh results/versions into LoaderTransformContext before manager snapshot copy.",
+        "Revised concurrency strategy uses LoaderTransformContext.reconcile(refreshResult, loader) under context lock before transform snapshot copy, rebuilds manager for stale snapshotVersion or affected target intersection, and keeps transform under context lock/read lock by default.",
+        "Revised RuntimeClassProvider current in-flight bytes and current target loader are finally-safe ThreadLocal stack scopes supporting nested transforms.",
+        "Revised cache key includes loader identity, target class name, source path, and metadata fingerprint: transformer class + sorted targets + source hash + diagnostic state.",
+        "Revised stale-state policy rebuilds affected per-loader TransformerManager from canonical current transformer registry when source bytes or metadata/target mapping changes."
+      ],
+      "key_components": [
+        {
+          "name": "ClassTransformPlugin",
+          "location": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java:51",
+          "responsibility": [
+            "Obtains non-null Instrumentation from ja-netfilter Environment.",
+            "Resolves transformer source root and compile output directory.",
+            "Currently scans source metadata and installs DeferredTransformerRuntime; should install InstrumentationSourceRuntime after redesign."
+          ],
+          "confidence": 0.97
+        },
+        {
+          "name": "DeferredTransformerRuntime",
+          "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:41",
+          "responsibility": [
+            "Current rejected central runtime abstraction implementing ClassFileTransformer.",
+            "Owns provider-chain creation, source target map, in-flight provider, per-loader contexts, compile/register/apply flow.",
+            "Behavior source to migrate, then remove/replace."
+          ],
+          "confidence": 0.97
+        },
+        {
+          "name": "EcjClassLoaderCompiler",
+          "location": "src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java:22",
+          "responsibility": [
+            "Compiles JavaSourceUnit list with ECJ.",
+            "Name environment resolves current sources, generated classes, target/plugin classloader resources, then system resources."
+          ],
+          "confidence": 0.95
+        },
+        {
+          "name": "TransformerSourceMetadataScanner/Index/Metadata",
+          "location": "src/main/java/settingdust/janet/classtransform/metadata",
+          "responsibility": [
+            "Scan transformer Java source text without loading target classes.",
+            "Infer transformer class name and extract string/class target metadata plus diagnostics."
+          ],
+          "confidence": 0.95
+        },
+        {
+          "name": "SourceIndexSnapshot refresh contract",
+          "location": "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:implementation_gates",
+          "responsibility": [
+            "Immutable monotonic-versioned snapshot of source files, source hashes, metadata fingerprints, target->source mappings, and diagnostics.",
+            "refreshIfChanged() runs before every transform match and serializes scan+publish with one refresh lock before findByTarget.",
+            "Publishes SourceIndexRefreshResult with snapshot/change-set, previousVersion/newVersion, affected sources/targets, and diagnosticsChanged.",
+            "Discovers added/deleted sources, transformer class rename, target add/remove/retarget, and invalid metadata."
+          ],
+          "confidence": 0.95
+        },
+        {
+          "name": "LoaderTransformContext concurrency contract",
+          "location": "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:implementation_gates",
+          "responsibility": [
+            "Runs reconcile(refreshResult, loader) under context lock before transform snapshot copy.",
+            "One context lock or equivalent read/write lock serializes reconcile, compile, canonical registry update, TransformerManager rebuild, manager swap, and by default TransformerManager.transform.",
+            "Transform uses a copied volatile/current TransformerManager snapshot after locked reconcile/rebuild/swap.",
+            "Prevents half-rebuilt manager state, duplicate stale transformers, and concurrent modification during source refresh/rebuild."
+          ],
+          "confidence": 0.95
+        },
+        {
+          "name": "ClassTransform library contracts",
+          "location": "core-1.15.0/additionalclassprovider-1.15.0 sources via IntelliJ library reads",
+          "responsibility": [
+            "TransformerManager consumes one IClassProvider and performs transform registration/application.",
+            "IClassProvider supplies class bytes and mutable enumeration map.",
+            "Official InstrumentationClassProvider observes loaders but cannot supply in-flight bytes or enumeration."
+          ],
+          "confidence": 0.95
+        }
+      ]
+    },
+    "research_digest": {
+      "relevant_files": [
+        {
+          "path": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java",
+          "purpose": ["Plugin lifecycle entrypoint"],
+          "why_relevant": ["Creates current runtime and owns Instrumentation install boundary."],
+          "key_elements": [
+            {
+              "element": "init(Environment, PluginConfig)",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java:51",
+              "description": "Obtains instrumentation, resolves paths, scans source index, constructs DeferredTransformerRuntime, installs it."
+            },
+            {
+              "element": "getTransformers()",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java:71",
+              "description": "Returns empty list because bytecode dispatch is owned by instrumentation path."
+            }
+          ],
+          "security_sensitivity": "internal",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.97
+        },
+        {
+          "path": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java",
+          "purpose": ["Rejected current runtime/provider-chain design"],
+          "why_relevant": ["Contains all behavior to split into the new cohesive runtime/provider module."],
+          "key_elements": [
+            {
+              "element": "DeferredTransformerRuntime implements ClassFileTransformer",
+              "type": "class",
+              "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:41",
+              "description": "Central abstraction user rejected; owns source/index/provider/context orchestration."
+            },
+            {
+              "element": "transform(...) ",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:73",
+              "description": "Normalizes class name, observes loader, scopes in-flight bytes, compiles matching sources, applies TransformerManager."
+            },
+            {
+              "element": "DeferredTransformerContext.ensureCompiled",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:207",
+              "description": "Builds source units from matching metadata, compiles with EcjClassLoaderCompiler, writes generated classes, registers ClassNodes, caches by source hash."
+            },
+            {
+              "element": "createClassProvider",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:374",
+              "description": "Current provider-chain seam: in-flight, map, path output, path source, official InstrumentationClassProvider."
+            }
+          ],
+          "security_sensitivity": "internal",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.97
+        },
+        {
+          "path": "src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java",
+          "purpose": ["Deferred Java source compilation"],
+          "why_relevant": ["Already supports compiling against target loader and plugin loader resources."],
+          "key_elements": [
+            {
+              "element": "EcjClassLoaderCompiler(List<ClassLoader>)",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java:25",
+              "description": "Accepts classloader list used for classpath/resource resolution."
+            },
+            {
+              "element": "ClassLoaderNameEnvironment.findClass/readFromClassLoaders",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java:214",
+              "description": "Resolves source units, generated class bytes, then classloader resources."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.95
+        },
+        {
+          "path": "src/main/java/settingdust/janet/classtransform/metadata/TransformerSourceMetadataScanner.java",
+          "purpose": ["Init-time source index scan"],
+          "why_relevant": ["Scans transformer Java sources without loading target classes."],
+          "key_elements": [
+            {
+              "element": "scan(Path)",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/metadata/TransformerSourceMetadataScanner.java:31",
+              "description": "Walks source root for .java files and returns TransformerSourceIndex."
+            },
+            {
+              "element": "scanSources(List<Path>)",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/metadata/TransformerSourceMetadataScanner.java:48",
+              "description": "Sorts paths for deterministic metadata scanning."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.95
+        },
+        {
+          "path": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java",
+          "purpose": ["Existing integration-style runtime behavior tests"],
+          "why_relevant": ["Covers deferred compilation, target-loader-only dependency, source hash invalidation, precompiled fallback, diagnostics."],
+          "key_elements": [
+            {
+              "element": "defersJavaSourceCompilationUntilTargetLoaderIsKnown",
+              "type": "function",
+              "location": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java:113",
+              "description": "Validates hidden.Dependency visible only through target loader compiles successfully."
+            },
+            {
+              "element": "repeatedTransformsReuseUnchangedDeferredCompilationAndSourceChangesProduceFreshBytes",
+              "type": "function",
+              "location": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java:184",
+              "description": "Validates source hash cache and invalidation behavior."
+            },
+            {
+              "element": "precompiledTransformersUnderSourceRootWorkWithoutCompiledOutputDirectory",
+              "type": "function",
+              "location": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java:313",
+              "description": "Validates sourceRoot .class fallback without creating .compiled output."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.95
+        },
+        {
+          "path": "src/test/java/settingdust/janet/classtransform/InstrumentationProviderChainTest.java",
+          "purpose": ["Rejected provider-chain tests to migrate"],
+          "why_relevant": ["Behavior worth preserving should move to RuntimeClassProvider tests; provider-chain framing should not remain."],
+          "key_elements": [
+            {
+              "element": "inFlightTargetBytesHavePriorityAndAreScopedToCurrentTransform",
+              "type": "function",
+              "location": "src/test/java/settingdust/janet/classtransform/InstrumentationProviderChainTest.java:30",
+              "description": "Preserve behavior but retarget to RuntimeClassProvider."
+            },
+            {
+              "element": "providerChainResolvesCompiledAndSourceRootBytecodeAndToleratesUnsupportedInstrumentationEnumeration",
+              "type": "function",
+              "location": "src/test/java/settingdust/janet/classtransform/InstrumentationProviderChainTest.java:58",
+              "description": "Replace chain-specific assertion with direct provider resolution/enumeration behavior."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.9
+        },
+        {
+          "path": "src/test/java/settingdust/janet/classtransform/DeferredTransformerRuntimeTest.java",
+          "purpose": ["Runtime installation test pattern"],
+          "why_relevant": ["Has RecordingInstrumentation proxy that can be reused for InstrumentationSourceRuntime tests."],
+          "key_elements": [
+            {
+              "element": "RecordingInstrumentation",
+              "type": "class",
+              "location": "src/test/java/settingdust/janet/classtransform/DeferredTransformerRuntimeTest.java:42",
+              "description": "InvocationHandler captures addTransformer calls and transformers; adapt for new runtime registration."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.9
+        },
+        {
+          "path": "src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java",
+          "purpose": ["Production log scope tests"],
+          "why_relevant": ["Must be updated from old DeferredTransformerRuntime file name to new runtime files without adding source censorship."],
+          "key_elements": [
+            {
+              "element": "productionLogsIncludeBoundedRecognizedTransformerDetails",
+              "type": "function",
+              "location": "src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java:57",
+              "description": "Recognized runtime/precompiled transformer logs should remain."
+            },
+            {
+              "element": "productionLogsExcludeAggregateRegistrationSummariesButKeepTargetScopedApplicationLogs",
+              "type": "function",
+              "location": "src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java:70",
+              "description": "Compile/register/apply logs should be target-scoped; no broad aggregate summaries."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.9
+        },
+        {
+          "path": "core-1.15.0-sources.jar!/net/lenni0451/classtransform/utils/tree/IClassProvider.java",
+          "purpose": ["ClassTransform provider contract"],
+          "why_relevant": ["RuntimeClassProvider must implement this exact contract."],
+          "key_elements": [
+            {
+              "element": "getClass(String name)",
+              "type": "function",
+              "location": "IClassProvider.java:23",
+              "description": "Dot-form class name, returns class bytecode, throws ClassNotFoundException."
+            },
+            {
+              "element": "getAllClasses()",
+              "type": "function",
+              "location": "IClassProvider.java:33",
+              "description": "Returns mutable map of dot-form class names to byte suppliers."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.95
+        },
+        {
+          "path": "additionalclassprovider-1.15.0-sources.jar!/net/lenni0451/classtransform/additionalclassprovider/InstrumentationClassProvider.java",
+          "purpose": ["Library reference/anti-model for custom runtime provider"],
+          "why_relevant": ["Shows why official provider alone is insufficient for this runtime design."],
+          "key_elements": [
+            {
+              "element": "InstrumentationClassProvider(Instrumentation)",
+              "type": "function",
+              "location": "InstrumentationClassProvider.java:29",
+              "description": "Registers itself as an Instrumentation transformer and tracks system class loader."
+            },
+            {
+              "element": "transform(...)",
+              "type": "function",
+              "location": "InstrumentationClassProvider.java:68",
+              "description": "Adds non-null classloaders and returns null; does not expose classfileBuffer."
+            },
+            {
+              "element": "getAllClasses()",
+              "type": "function",
+              "location": "InstrumentationClassProvider.java:48",
+              "description": "Throws UnsupportedOperationException, so cannot be sole provider for enumeration."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.95
+        }
+      ],
+      "patterns_found": [
+        {
+          "name": "Lazy target-matched source compilation",
+          "category": "runtime-transform",
+          "confidence": 0.95,
+          "source": "codebase_analysis",
+          "example_location": ["src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:207"]
+        },
+        {
+          "name": "Classloader-aware ECJ name environment",
+          "category": "compile",
+          "confidence": 0.95,
+          "source": "codebase_analysis",
+          "example_location": ["src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java:214"]
+        },
+        {
+          "name": "Bounded production logging",
+          "category": "observability",
+          "confidence": 0.9,
+          "source": "codebase_analysis",
+          "example_location": ["src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java:14"]
+        }
+      ],
+      "dependencies": {
+        "internal": [
+          "ClassTransformPlugin -> TransformerSourceMetadataScanner/SourceIndexManager -> InstrumentationSourceRuntime",
+          "InstrumentationSourceRuntime -> RuntimeClassProvider + LoaderTransformContext",
+          "LoaderTransformContext -> EcjClassLoaderCompiler + TransformerManager",
+          "RuntimeClassProvider -> compiledClassBytes + compiledOutputDir + sourceRoot + observed loaders"
+        ],
+        "external": [
+          "java.lang.instrument.Instrumentation",
+          "java.lang.instrument.ClassFileTransformer",
+          "net.lenni0451.classtransform.TransformerManager",
+          "net.lenni0451.classtransform.utils.tree.IClassProvider",
+          "net.lenni0451.classtransform.mixinstranslator.MixinsTranslator",
+          "org.eclipse.jdt:ecj:3.46.0",
+          "com.gitee.ja-netfilter:ja-netfilter:2025.3.0"
+        ]
+      },
+      "gotchas": [
+        {
+          "text": "Official InstrumentationClassProvider.getAllClasses() throws UnsupportedOperationException and cannot enumerate observed loader resources.",
+          "confidence": 0.95
+        },
+        {
+          "text": "ClassFileTransformer receives slash-form className but IClassProvider and metadata use dot-form class names.",
+          "confidence": 0.95
+        },
+        {
+          "text": "The currently transforming target bytes may differ from bytes loadable through the target loader; provider lookup must prefer in-flight classfileBuffer.",
+          "confidence": 0.9
+        },
+        {
+          "text": "Source hash invalidation may need TransformerManager rebuild if repeated addTransformer leaves stale transformer state.",
+          "confidence": 0.95
+        },
+        {
+          "text": "Decision resolved: rebuild affected per-loader TransformerManager from canonical current transformer registry on relevant source/metadata changes; do not rely on incremental re-register.",
+          "confidence": 0.95
+        },
+        {
+          "text": "WeakHashMap values can accidentally retain their weak keys; LoaderTransformContext must not store a strong ClassLoader reference when keyed by that loader.",
+          "confidence": 0.95
+        },
+        {
+          "text": "Source hash alone misses metadata target changes; cache fingerprint must include transformer class, sorted targets, source hash, and diagnostic state.",
+          "confidence": 0.95
+        },
+        {
+          "text": "A source retarget can be missed if refresh only happens after findByTarget returns no sources; runtime must refresh before every transform match.",
+          "confidence": 0.95
+        },
+        {
+          "text": "File attributes may be used only as a cheap prefilter; source hash and metadata fingerprint remain the correctness key for source and target mapping changes.",
+          "confidence": 0.95
+        },
+        {
+          "text": "Refresh publication race is closed by a single SourceIndexManager refresh lock and monotonic snapshot versions; older scans cannot publish over newer snapshots.",
+          "confidence": 0.95
+        },
+        {
+          "text": "SourceIndexRefreshResult must carry changed source and target sets from SourceIndexManager to InstrumentationSourceRuntime, which then calls LoaderTransformContext.reconcile(refreshResult, loader) before manager snapshot copy.",
+          "confidence": 0.95
+        },
+        {
+          "text": "SourceIndexManager must not know loader contexts; reconcile is owned by InstrumentationSourceRuntime plus LoaderTransformContext.",
+          "confidence": 0.95
+        },
+        {
+          "text": "Concurrent ClassFileTransformer callbacks must not mutate/read the same TransformerManager during rebuild; use locked reconcile/rebuild/swap and keep transform under context lock/read lock by default unless ClassTransform thread-safety is proven.",
+          "confidence": 0.95
+        },
+        {
+          "text": "getAllClasses duplicate suppression is required: dot-name de-duplication, compiledOutputDir priority, skip sourceRoot entries when same path/subtree as compiledOutputDir, and never enumerate observed loaders.",
+          "confidence": 0.95
+        },
+        {
+          "text": "In-flight class bytes and current target loader cannot be global/shared mutable fields because nested or concurrent transforms require ThreadLocal stack scopes with finally-safe exit.",
+          "confidence": 0.95
+        },
+        {
+          "text": "LoggingVerbosityTest currently reads DeferredTransformerRuntime.java by path; it must be updated when runtime class names change.",
+          "confidence": 0.9
+        }
+      ],
+      "domain_context": {
+        "security_considerations": [
+          {
+            "area": "ClassLoader lifecycle",
+            "location": "RuntimeClassProvider/LoaderTransformContext design",
+            "concern": "Strong references to application classloaders can leak transformed applications; use WeakHashMap-backed sets/maps."
+          },
+          {
+            "area": "ClassLoader weak-key registry",
+            "location": "LoaderTransformContext design",
+            "concern": "WeakHashMap value retaining the key ClassLoader defeats weak-key cleanup; context must receive loader per operation or hold WeakReference/string identity only."
+          },
+          {
+            "area": "User transformer source",
+            "location": "src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java",
+            "concern": "Explicitly protected from edits/deletes/moves by user instruction; verification must rely only on changed-file-list/status absence, not content inspection."
+          }
+        ],
+        "testing_patterns": {
+          "framework": "JUnit Jupiter via Gradle test task",
+          "coverage_areas": [
+            "Fake/recording Instrumentation registration",
+            "RuntimeClassProvider in-flight priority and scoped exit",
+            "Target-loader-only ECJ dependency resolution",
+            "Source hash invalidation and unchanged-source cache reuse",
+            "Metadata target mapping invalidation before cache reuse",
+            "Metadata retargeting: old target no longer transforms and new target starts transforming after retarget",
+            "SourceIndexManager refreshIfChanged discovers added/deleted/renamed/retargeted/invalid sources before findByTarget and cannot let an older scan publish over a newer snapshot",
+            "SourceIndexRefreshResult change-set is reconciled into LoaderTransformContext before transform manager snapshot copy",
+            "Retarget reconcile: old target no longer transforms, new target starts transforming, and no stale duplicate transformer remains",
+            "Stale transformer duplicate prevention through per-loader manager rebuild",
+            "Concurrent transform plus source refresh/reconcile/rebuild avoids duplicate stale transformers and concurrent modification; transform lock/read-lock coverage is the default",
+            "getAllClasses dot-name de-duplication with compiledOutputDir priority and sourceRoot compiledOutputDir subtree skip",
+            "Weak loader leak/value-not-retain-key behavior",
+            "Nested in-flight/current-loader ThreadLocal stack reentrancy behavior",
+            "Recognized transformer and transform-applied logs",
+            "No real javaagent dependency"
+          ],
+          "test_organization": "Existing tests live under src/test/java/settingdust/janet/classtransform; provider-chain tests should be renamed/replaced with runtime/provider behavior tests.",
+          "mock_patterns": [
+            "Instrumentation proxy via InvocationHandler recording addTransformer calls",
+            "URLClassLoader with temp-directory class bytes",
+            "InMemoryClassLoader for transformed target byte arrays",
+            "ECJ-compiled JavaSourceUnit fixtures"
+          ]
+        },
+        "error_handling": "Compiler failures should throw IllegalStateException containing target class, source path, diagnostics, and missing type details; transform failures should log DebugInfo.error and rethrow RuntimeException or wrap checked exceptions.",
+        "data_flow": "PluginConfig -> sourceRoot/compiledOutputDir -> SourceIndexManager immutable monotonic SourceIndexSnapshot + SourceIndexRefreshResult (snapshot, changed, previousVersion, newVersion, affected/added/removed/changed sources, affected old/new/all targets, diagnosticsChanged) -> InstrumentationSourceRuntime transform callback -> refreshIfChanged before findByTarget -> pass refresh result/version to LoaderTransformContext -> reconcile(refreshResult, loader) under context lock -> RuntimeClassProvider ThreadLocal in-flight/current-loader scope -> LoaderTransformContext locked ECJ compile/canonical registry update/manager rebuild/swap/transform by default -> transformed bytes returned to JVM."
+      },
+      "open_questions": []
+    },
+    "prior_decisions": [
+      {
+        "decision": "Use a small cohesive runtime module rather than a single combined IClassProvider + ClassFileTransformer component.",
+        "rationale": [
+          "ClassFileTransformer lifecycle orchestration and IClassProvider byte resolution have different responsibilities and test seams.",
+          "Separating SourceIndexManager makes init-time scan/no-target-load invariant explicit.",
+          "RuntimeClassProvider remains a single direct provider with explicit resolution order, so this is not another generic provider-chain layer."
+        ],
+        "evidence": [
+          "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:41",
+          "core-1.15.0-sources.jar!/net/lenni0451/classtransform/utils/tree/IClassProvider.java:12",
+          "JDK ClassFileTransformer.java:160"
+        ],
+        "confidence": 0.9,
+        "linked_constraints": ["Redesign away from DeferredTransformerRuntime", "Directly manage runtime provider/source index responsibilities"],
+        "linked_patterns": ["Lazy target-matched source compilation", "Classloader-aware ECJ name environment"]
+      },
+      {
+        "decision": "Do not use official InstrumentationClassProvider as the central provider in the new design.",
+        "rationale": [
+          "It observes loaders but does not expose current classfileBuffer during transform.",
+          "Its getAllClasses throws UnsupportedOperationException.",
+          "User requested a custom instrumentation-aware source-index runtime/provider rather than another wrapper around provider chain design."
+        ],
+        "evidence": [
+          "additionalclassprovider-1.15.0-sources.jar!/InstrumentationClassProvider.java:25-72",
+          "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:374"
+        ],
+        "confidence": 0.92,
+        "linked_constraints": ["RuntimeClassProvider direct resolution order", "No generic provider-chain layer"],
+        "linked_patterns": ["RuntimeClassProvider in-flight priority"]
+      },
+      {
+        "decision": "Resolve runtime redesign blockers as implementation requirements rather than open decisions.",
+        "rationale": [
+          "Reviewer/critic blockers were concrete correctness requirements, not unknown product choices.",
+          "Weak loader retention, metadata invalidation, manager stale-state, observed-loader boundary, and DeferredTransformerRuntime removal now have explicit contracts in plan.yaml.",
+          "Plan status is ready_for_contract_validation; T3 production implementation remains gated until T2 explicitly validates B1/B2 contracts as passed."
+        ],
+        "evidence": [
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:resolved_decisions",
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:contracts"
+        ],
+        "confidence": 0.95,
+        "linked_constraints": ["Weak loader no-retain-key", "Metadata fingerprint invalidation", "Rebuild per-loader TransformerManager", "Observed loaders fallback only", "Remove DeferredTransformerRuntime central abstraction"],
+        "linked_patterns": ["Lazy target-matched source compilation", "RuntimeClassProvider in-flight priority"]
+      },
+      {
+        "decision": "B1 is resolved by making refresh-before-match immutable SourceIndexSnapshot plus SourceIndexRefreshResult an implementation contract with a single refresh publication lock.",
+        "rationale": [
+          "Retargeting must be discovered before findByTarget, otherwise new targets can be missed and old targets can keep stale behavior.",
+          "A single immutable monotonic snapshot gives transform callbacks a consistent view of source files, hashes, metadata fingerprints, target mappings, and diagnostics.",
+          "Serializing scan+publish under one refresh lock prevents an older scan from overwriting a newer snapshot.",
+          "SourceIndexRefreshResult carries the exact source/target change set needed by runtime/context reconcile while source hash and metadata fingerprint remain correctness keys."
+        ],
+        "evidence": [
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:implementation_gates",
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:D6-source-index-snapshot-refresh"
+        ],
+        "confidence": 0.95,
+        "linked_constraints": ["B1-source-index-refresh-contract", "Metadata fingerprint invalidation"],
+        "linked_patterns": ["Refresh before findByTarget", "Immutable SourceIndexSnapshot"]
+      },
+      {
+        "decision": "B2 is resolved by SourceIndexRefreshResult -> LoaderTransformContext.reconcile under context lock before manager snapshot copy, plus transform lock/read-lock coverage by default and ThreadLocal stack scopes.",
+        "rationale": [
+          "ClassFileTransformer callbacks can be concurrent, so compile/registry/rebuild/swap must be serialized per loader.",
+          "Retarget changes must invalidate old targets and activate new targets in the relevant loader context before transform snapshot copy.",
+          "Transform should see a stable TransformerManager instance and never half-rebuilt mutable state; without proven ClassTransform thread-safety, transform shares the context lock/read lock.",
+          "In-flight target bytes/current loader must be per-thread and stack-scoped to support nested transforms and finally-safe cleanup."
+        ],
+        "evidence": [
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:implementation_gates",
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:D7-concurrent-transform-rebuild-snapshot"
+        ],
+        "confidence": 0.95,
+        "linked_constraints": ["B2-concurrent-transform-rebuild-contract", "Observed loaders fallback only", "Weak loader no-retain-key"],
+        "linked_patterns": ["Locked reconcile and atomic manager swap", "SourceIndexRefreshResult change-set", "ThreadLocal stack-scoped runtime context"]
+      },
+      {
+        "decision": "Protected transformer validation is changed-file-list/status only.",
+        "rationale": [
+          "Reviewer rejected any instruction that requires diffing, reading, grepping, or inspecting protected transformer contents.",
+          "Absence from git diff --name-only, git status --porcelain, or equivalent changed-file list is sufficient to prove the task did not modify the protected path."
+        ],
+        "evidence": [
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:quality_warnings",
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:T3/T4/T5/T6 success criteria"
+        ],
+        "confidence": 0.95,
+        "linked_constraints": ["Do not edit protected user transformer", "No protected content inspection"],
+        "linked_patterns": ["Changed-file-list-only validation"]
+      },
+      {
+        "decision": "Phase 3 is ready after this plan-only revision; B1-refresh-publication-race and B1-B2-refresh-change-set-to-loader-context are not open architecture blockers.",
+        "rationale": [
+          "The plan now selects the single refresh lock strategy, defines SourceIndexRefreshResult shape, and defines LoaderTransformContext.reconcile semantics.",
+          "Remaining implementation work is to realize and test the documented contracts, not to decide architecture."
+        ],
+        "evidence": [
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:D6-source-index-snapshot-refresh",
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:D7-concurrent-transform-rebuild-snapshot",
+          "docs/plan/20260616-source-index-instrumentation-runtime-redesign/plan.yaml:D8-get-all-classes-deduplication"
+        ],
+        "confidence": 0.95,
+        "linked_constraints": ["B1-source-index-refresh-contract", "B2-concurrent-transform-rebuild-contract"],
+        "linked_patterns": ["Single refresh lock", "Loader context reconcile", "Transform lock by default"]
+      }
+    ],
+    "reuse_notes": [
+      {
+        "path": "src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java",
+        "trust": "high"
+      },
+      {
+        "path": "src/main/java/settingdust/janet/classtransform/metadata/TransformerSourceMetadataScanner.java",
+        "trust": "high"
+      },
+      {
+        "path": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java",
+        "trust": "low"
+      },
+      {
+        "path": "src/test/java/settingdust/janet/classtransform/InstrumentationProviderChainTest.java",
+        "trust": "low"
+      },
+      {
+        "path": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java",
+        "trust": "high"
+      },
+      {
+        "path": "src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java",
+        "trust": "high"
+      }
+    ]
+  }
+}

@@ -1,0 +1,248 @@
+plan_id: 20260616-instrumentation-class-provider-replacement
+objective: >
+  Replace the current custom loader-aware class-provider implementation with ClassTransform's
+  InstrumentationClassProvider while preserving deferred ECJ compilation, target-loader-aware compile
+  classpath, recognized-transformer logs, and application-path logs.
+created_at: "2026-06-16T00:00:00+08:00"
+created_by: gem-planner
+status: in_progress
+tldr: |
+  IntelliJ Index MCP confirmed the current provider path is centered on LoaderAwareClassProvider
+  and DeferredTransformerRuntime.DeferredTransformerContext. InstrumentationClassProvider is
+  available from additionalclassprovider 1.15.0 and requires live Instrumentation; it observes
+  class loaders through its own ClassFileTransformer, but getAllClasses() is unsupported. The
+  safest replacement is to instantiate one shared InstrumentationClassProvider from
+  ClassTransformPlugin.init/DeferredTransformerRuntime and compose it with library path/map
+  providers for compiled/source-root transformer bytecode and current in-flight target bytes.
+  Remove LoaderAwareClassProvider only after its three responsibilities are split across supported
+  ClassTransform providers or minimal purpose-specific glue.
+
+plan_metrics:
+  wave_1_task_count: 1
+  total_dependencies: 3
+  risk_score: medium
+quality_warnings:
+  - InstrumentationClassProvider.getAllClasses() throws UnsupportedOperationException, so it cannot be the only provider if wildcard/class enumeration is needed.
+  - InstrumentationClassProvider only knows class loaders observed by its transformer; tests without real Instrumentation must use a recording Instrumentation proxy or validate fallback behavior.
+  - Current LoaderAwareClassProvider also supplies in-flight target bytes and compiled/source-root enumeration; replacement must preserve these behaviors explicitly.
+
+open_questions:
+  - question: Should runtime keep a tiny in-flight target provider to expose classfileBuffer during transform?
+    context: InstrumentationClassProvider reads loader resources and does not expose the currently-transforming byte array.
+    type: decision_blocker
+    affects: [T2-provider-replacement]
+  - question: Should precompiled transformer discovery continue to use ClassTransformPlugin.discoverTransformerClassNames or a PathClassProvider/DelegatingClassProvider getAllClasses chain?
+    context: Existing code registers precompiled transformers by reading class files directly and logging target metadata; this may not need provider enumeration.
+    type: research
+    affects: [T2-provider-replacement, T3-tests]
+
+pre_mortem:
+  overall_risk_level: medium
+  critical_failure_modes:
+    - scenario: Replacing LoaderAwareClassProvider with only InstrumentationClassProvider drops access to compiled transformer bytecode.
+      likelihood: high
+      impact: critical
+      mitigation: Compose InstrumentationClassProvider with PathClassProvider/MapClassProvider or keep direct registration paths for compiled outputs.
+    - scenario: Target-loader-only dependencies are not visible because InstrumentationClassProvider has not observed the loader yet.
+      likelihood: medium
+      impact: high
+      mitigation: Construct provider before installing runtime or ensure it is registered as an Instrumentation transformer early; preserve ECJ classpath list from targetLoaderDependencies.
+    - scenario: ClassTransform resolves the target class through loader resources instead of the in-flight classfileBuffer and sees stale/original bytes.
+      likelihood: medium
+      impact: high
+      mitigation: Add a first-delegate in-flight MapClassProvider/minimal provider scoped to transform() before InstrumentationClassProvider.
+  assumptions:
+    - ja-netfilter Environment provides non-null Instrumentation in production; current ClassTransformPlugin.init already rejects null.
+    - Source-set compile path remains ECJ with target loader and plugin loader dependencies.
+    - User-owned transformer src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java must not be deleted or modified.
+
+tasks:
+  - id: T1-verify-provider-contracts
+    title: Verify ClassTransform provider contracts before editing
+    description: >
+      Use IntelliJ Index MCP to re-open the exact library sources and confirm constructor/API behavior for
+      InstrumentationClassProvider, DelegatingClassProvider, PathClassProvider, MapClassProvider,
+      IClassProvider, and TransformerManager before implementation.
+    wave: 1
+    agent: gem-implementer
+    status: completed
+    covers: [provider-api, semantic-verification]
+    dependencies: []
+    conflicts_with: []
+    context_files:
+      - path: jar://.../additionalclassprovider-1.15.0-sources.jar!/net/lenni0451/classtransform/additionalclassprovider/InstrumentationClassProvider.java
+        description: Constructor requires Instrumentation; implements IClassProvider and ClassFileTransformer; tracks observed ClassLoaders; getAllClasses unsupported.
+      - path: jar://.../additionalclassprovider-1.15.0-sources.jar!/net/lenni0451/classtransform/additionalclassprovider/DelegatingClassProvider.java
+        description: Delegates getClass in order and merges getAllClasses while ignoring UnsupportedOperationException.
+      - path: jar://.../additionalclassprovider-1.15.0-sources.jar!/net/lenni0451/classtransform/additionalclassprovider/PathClassProvider.java
+        description: Reads .class files from a Path and optionally falls back to parent provider.
+      - path: jar://.../core-1.15.0-sources.jar!/net/lenni0451/classtransform/TransformerManager.java
+        description: Constructor accepts one IClassProvider used for ClassTree/annotation resolution.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria: []
+    success_criteria:
+      - IDE semantic evidence confirms InstrumentationClassProvider API shape and no newer overloads are present on current dependency version.
+      - Implementation notes explicitly identify which current LoaderAwareClassProvider responsibilities are replaced by which provider/delegate.
+    tech_stack: [Java 8 bytecode target, Gradle Kotlin DSL, ClassTransform 1.15.0, ja-netfilter 2025.3.0, ECJ 3.46.0, JUnit 5]
+    test_coverage: null
+    diag: null
+    handoff:
+      do_not_reinvestigate:
+        - IntelliJ index was available: isDumbMode=false, isIndexing=false.
+        - InstrumentationClassProvider constructor is InstrumentationClassProvider(Instrumentation instrumentation).
+        - InstrumentationClassProvider.getAllClasses() throws UnsupportedOperationException.
+      required_test_first: none
+      target_files:
+        - src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java
+        - src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+      minimal_change: Verification-only task; do not modify code.
+      acceptance_checks:
+        - Re-run IntelliJ Index MCP reads for provider APIs if dependency version changes.
+
+  - id: T2-provider-replacement
+    title: Replace LoaderAwareClassProvider usage with Instrumentation-backed provider chain
+    description: >
+      Refactor DeferredTransformerRuntime so contexts no longer construct LoaderAwareClassProvider.
+      Create a shared InstrumentationClassProvider from the live Instrumentation and pass an ordered
+      IClassProvider chain to each TransformerManager. The chain should preserve scoped in-flight target
+      bytes, compiled/source-root bytecode lookup, and target/application loader lookup through
+      InstrumentationClassProvider.
+    wave: 2
+    agent: gem-implementer
+    status: completed
+    covers: [provider-replacement, runtime-integration]
+    dependencies: [T1-verify-provider-contracts]
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java
+        description: Current constructor accepts Instrumentation but ignores it except install(); inner context constructs LoaderAwareClassProvider and TransformerManager.
+      - path: src/main/java/settingdust/janet/classtransform/LoaderAwareClassProvider.java
+        description: Current custom provider combines in-flight bytes, compiled/source-root path reads, target/plugin loader reads, cache, and getAllClasses.
+      - path: src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+        description: init obtains Environment.getInstrumentation(), builds DeferredTransformerRuntime, then calls runtime.install(instrumentation).
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Use ClassTransform InstrumentationClassProvider for loader/resource-backed class resolution.
+      - Remove the current custom LoaderAwareClassProvider implementation when its behavior is no longer referenced.
+      - Preserve ECJ deferred source compilation and target-loader-aware compilation.
+      - Preserve recognized-transformer logs and application-path logs; do not add broad debug noise.
+      - Do not modify src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java.
+    success_criteria:
+      - DeferredTransformerRuntime has no field/constructor usage of LoaderAwareClassProvider.
+      - TransformerManager receives a provider chain including InstrumentationClassProvider and path/in-flight support where required.
+      - targetLoaderDependencies(loader) continues to provide target loader plus plugin loader to EcjClassLoaderCompiler.
+      - ClassTransformPlugin.init still fails fast when Environment.getInstrumentation() returns null.
+    tech_stack: [Java, ClassTransform additionalclassprovider, Instrumentation, ECJ]
+    test_coverage: Update unit tests in T3.
+    diag: null
+    handoff:
+      do_not_reinvestigate:
+        - LoaderAwareClassProvider current usage points found by IntelliJ text/symbol search: DeferredTransformerRuntime.java lines 75, 97, 167, 176; LoaderAwareClassProviderTest.java.
+        - InstrumentationClassProvider transform() records non-null loaders and returns null; it must be installed/registered to observe loaders.
+        - DelegatingClassProvider ignores UnsupportedOperationException from delegates when merging getAllClasses.
+      required_test_first: Add/update tests that fail with current direct-only replacement before removing LoaderAwareClassProvider.
+      target_files:
+        - src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java
+        - src/main/java/settingdust/janet/classtransform/LoaderAwareClassProvider.java
+        - src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+      minimal_change: Prefer composing existing ClassTransform providers over introducing a new broad custom provider. If a tiny in-flight provider is unavoidable, keep it scoped and documented as not a loader-aware provider replacement.
+      acceptance_checks:
+        - No references remain to LoaderAwareClassProvider after removal.
+        - Runtime still registers MixinsTranslator and compiled/precompiled transformers.
+        - No changes under src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java.
+
+  - id: T3-tests-and-validation
+    title: Update tests for instrumentation-backed provider behavior
+    description: >
+      Replace LoaderAwareClassProvider-specific tests with runtime/provider-chain tests. Tests should prove
+      Instrumentation is consumed, provider fallback works without real JVM agent state, target-loader-only
+      ECJ dependencies still compile, and logs stay limited to recognized/application events.
+    wave: 3
+    agent: gem-implementer
+    status: completed
+    covers: [tests, validation]
+    dependencies: [T2-provider-replacement]
+    conflicts_with: []
+    context_files:
+      - path: src/test/java/settingdust/janet/classtransform/LoaderAwareClassProviderTest.java
+        description: Current tests cover in-flight priority, path enumeration, cache, and bootstrap fallback for the custom provider; likely delete/replace after provider removal.
+      - path: src/test/java/settingdust/janet/classtransform/DeferredTransformerRuntimeTest.java
+        description: Contains RecordingInstrumentation proxy and install registration assertion.
+      - path: src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        description: Existing integration-style tests for deferred compilation, target loader dependencies, source-change recompilation, diagnostics, and precompiled transformers.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Tests validate replacement behavior without requiring a real javaagent Instrumentation instance.
+      - Tests preserve target-loader-aware ECJ compile behavior.
+      - Tests avoid repository-content censorship assertions and broad debug-noise checks.
+    success_criteria:
+      - ./gradlew test passes with JAVA_HOME=D:\Applications\Scoop\apps\intellij-jbr25-sdk-jcef\current.
+      - Tests prove target-loader-only hidden.Dependency still compiles in defersJavaSourceCompilationUntilTargetLoaderIsKnown.
+      - Tests prove runtime installs both runtime transformer and InstrumentationClassProvider as needed, or documents one combined registration path if changed.
+      - LoggingVerbosityTest, if touched, remains focused on excluding high-volume lookup details only.
+    tech_stack: [JUnit 5, Gradle, Instrumentation proxy]
+    test_coverage: Runtime unit tests plus existing ClassTransformPlugin integration tests.
+    diag: null
+    handoff:
+      do_not_reinvestigate:
+        - DeferredTransformerRuntimeTest already has a RecordingInstrumentation InvocationHandler suitable to extend.
+        - ClassTransformPluginTest has helper runtimeFor/transformTarget patterns and in-memory loaders for runtime integration checks.
+      required_test_first: Update or add tests before deleting LoaderAwareClassProviderTest.
+      target_files:
+        - src/test/java/settingdust/janet/classtransform/LoaderAwareClassProviderTest.java
+        - src/test/java/settingdust/janet/classtransform/DeferredTransformerRuntimeTest.java
+        - src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        - src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java
+      minimal_change: Remove tests only when their covered behavior is replaced by provider-chain/runtime tests.
+      acceptance_checks:
+        - ./gradlew test
+        - IDE diagnostics for changed Java test and runtime files
+
+  - id: T4-review-provider-removal
+    title: Review replacement for semantic and runtime regressions
+    description: >
+      Review the implementation for ClassTransform provider compatibility, Instrumentation lifecycle,
+      class-loader visibility, deletion safety, and log/test-scope discipline.
+    wave: 4
+    agent: gem-reviewer
+    status: completed
+    covers: [review, regression-risk]
+    dependencies: [T3-tests-and-validation]
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java
+        description: Main runtime/provider integration point.
+      - path: src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+        description: Production source of live Instrumentation.
+      - path: build.gradle.kts
+        description: Confirms ClassTransform additionalclassprovider 1.15.0 dependency is already present.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria: []
+    success_criteria:
+      - Reviewer verifies no custom loader-aware bytecode lookup remains unless explicitly scoped to in-flight bytes/path-only support.
+      - Reviewer verifies target-loader-aware ECJ compile and recognized/application logs are preserved.
+      - Reviewer verifies user transformer file is untouched.
+    requires_review: true
+    review_depth: standard
+    review_security_sensitive: false
+
+reviewer_focus:
+  - provider ordering and getAllClasses behavior
+  - live Instrumentation lifecycle and duplicate transformer registration risk
+  - target-loader-only dependency compilation
+  - removal of LoaderAwareClassProvider tests without losing coverage
+  - log-noise and user transformer preservation
+
+prd_update_recommended: false

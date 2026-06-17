@@ -1,0 +1,280 @@
+{
+  "context_envelope": {
+    "meta": {
+      "plan_id": "20260616-lightweight-transformer-manager-pipeline",
+      "created_at": "2026-06-17T00:00:00+08:00",
+      "last_updated": "2026-06-17T15:15:00+08:00",
+      "version": 10,
+      "source": [
+        "user task_definition",
+        "docs/PRD.md",
+        "local file inspection",
+        "memory_seed",
+        "final reviewer/critic blocker revision",
+        "Wave 1 integration review reconciliation",
+        "T5 plugin init/config wiring implementation",
+        "T6 test migration and full regression",
+        "T7 runtime documentation update",
+        "T8 architecture and boundary review",
+        "plan closure"
+      ]
+    },
+    "scope": {
+      "purpose": [
+        "Reusable implementation context for agents executing the PRD-aligned lightweight runtime refactor.",
+        "Avoid re-discovery of runtime classes, protected-file boundary, build/test commands, and T0-T5 handoffs."
+      ],
+      "applies_to": [
+        "Runtime Java transformer source pipeline",
+        "ja-netfilter ClassTransform plugin bootstrap",
+        "ECJ lazy compilation with target ClassLoader visibility",
+        "Architecture simplification from per-loader/context runtime to one global TransformerManager runtime"
+      ],
+      "non_goals": [
+        "No live file watching or hot reload for source changes in MVP; only startup/explicit re-scan snapshot replacement.",
+        "No per-loader TransformerManager or complex LoaderContext abstraction in MVP.",
+        "No reading, diffing, grepping, inspecting, hashing by content, or quoting src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java content.",
+        "Do not broaden T6 test migration during T5 beyond focused plugin config/wiring coverage."
+      ]
+    },
+    "tech_stack": [
+      {
+        "name": "Java",
+        "version": "Production source compatibility Java 8; compileJava uses Java 25 toolchain with --release 8",
+        "usage_context": "PluginEntry implementation, ClassFileTransformer runtime, ECJ helpers, JUnit tests.",
+        "config_files": [
+          "build.gradle.kts"
+        ]
+      },
+      {
+        "name": "Gradle Kotlin DSL",
+        "version": "wrapper-managed",
+        "usage_context": "Build, source sets, shadow jar, tests, transformer source copying.",
+        "config_files": [
+          "settings.gradle.kts",
+          "build.gradle.kts"
+        ]
+      },
+      {
+        "name": "Lenni0451/ClassTransform",
+        "version": "1.15.0",
+        "usage_context": "TransformerManager, ClassTransform annotations, Mixins translator, bytecode transform execution.",
+        "config_files": [
+          "build.gradle.kts"
+        ]
+      },
+      {
+        "name": "ja-netfilter plugin API",
+        "version": "2025.3.0",
+        "usage_context": "PluginEntry.init, Environment instrumentation, PluginConfig.",
+        "config_files": [
+          "build.gradle.kts"
+        ]
+      }
+    ],
+    "conventions": [
+      "Main plugin entry is src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java.",
+      "PluginEntry.getTransformers() intentionally returns Collections.emptyList(); ClassTransform owns bytecode dispatch.",
+      "Default transformer source root is config-dir/transformers; default compile output is config-dir/transformers/.compiled.",
+      "Compatibility config keys are transformerJavaSources and transformerCompileOutputDir.",
+      "Transformer authoring sources live under src/transformers/java and are copied to build/libs/transformers by the build.",
+      "Tests use safe generic fixtures such as example.Target/example.TargetTransformer."
+    ],
+    "constraints": {
+      "hard": [
+        "docs/PRD.md is the source of truth for the runtime pipeline.",
+        "Use a single global TransformerManager as registration/execution center.",
+        "Startup scans source metadata but must not eagerly compile all transformers.",
+        "Lazy compile happens only on target hit.",
+        "Cache is source-hash-centric but must distinguish target loader identity/context.",
+        "ECJ resolution must include current target loader plus plugin/ClassTransform visibility.",
+        "Default compile failure skips the failed transformer, logs clearly, and continues other transformers.",
+        "Strict/debug fail-fast is deferred for MVP unless an existing config/debug switch is discovered without expanding scope.",
+        "Do not read/diff/grep/inspect src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java content.",
+        "Compile cache key, registration key, and transform dispatch key are separate concepts and must not be collapsed into a source-hash-only key."
+      ],
+      "compatibility": [
+        "Source changes are observed only through startup or explicit re-scan snapshot replacement; no live file watching or hot reload is required.",
+        "Existing config keys transformerJavaSources and transformerCompileOutputDir are current compatibility concerns.",
+        "Build/test command uses JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current with .\\gradlew.bat test/build."
+      ],
+      "security_requirements": [
+        "Protected transformer validation is path/status-only.",
+        "Runtime transformer code is trusted executable code in the target JVM; docs/tests must avoid unsafe target-specific guidance.",
+        "Tests/reviews must use safe fixture roots; production runtime may scan configured runtime source roots according to configuration."
+      ]
+    },
+    "architecture_snapshot": {
+      "key_dirs": {
+        "src/main/java/settingdust/janet/classtransform": [
+          "Plugin entry and runtime/index/provider classes."
+        ],
+        "src/main/java/settingdust/janet/classtransform/compile": [
+          "ECJ compiler helper, source unit, compiled class, compilation result/diagnostics."
+        ],
+        "src/main/java/settingdust/janet/classtransform/metadata": [
+          "Transformer source metadata scanner and DTO/index classes."
+        ],
+        "src/test/java/settingdust/janet/classtransform": [
+          "JUnit lifecycle/runtime/logging/scanner tests."
+        ],
+        "docs/plan/20260616-lightweight-transformer-manager-pipeline": [
+          "Current planning artifacts."
+        ]
+      },
+      "patterns": [
+        "InstrumentationSourceRuntime owns one global TransformerManager inside the runtime.",
+        "T0 selected generated unique transformer binary names as the minimal isolation mechanism compatible with one global TransformerManager.",
+        "SourceIndexManager produces source hashes, metadata fingerprints, and target lookup for startup/explicit-rescan snapshots.",
+        "TransformerSourceMetadataScanner extracts string @CTransformer/@Mixin target metadata without executing source code.",
+        "EcjClassLoaderCompiler accepts ClassLoaders and compiles JavaSourceUnit instances to class bytes/diagnostics.",
+        "T5 completed: ClassTransformPlugin.init reads transformerJavaSources for explicit source scanning, reads transformerCompileOutputDir for output placement, guards configured source inputs from output containment, constructs SourceIndexManager/InstrumentationSourceRuntime, and installs the runtime without eager compilation."
+      ],
+      "key_components": [
+        {
+          "name": "ClassTransformPlugin",
+          "location": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java",
+          "responsibility": [
+            "ja-netfilter PluginEntry metadata and init.",
+            "Resolve transformer source root, explicit transformerJavaSources, and compile output directory.",
+            "Construct SourceIndexManager and InstrumentationSourceRuntime, then install the ClassFileTransformer."
+          ],
+          "confidence": 1.0
+        },
+        {
+          "name": "InstrumentationSourceRuntime",
+          "location": "src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java",
+          "responsibility": [
+            "ClassFileTransformer entry point.",
+            "Own one global TransformerManager, source snapshot reconciliation, lazy compile/cache/register, and install hook."
+          ],
+          "confidence": 1.0
+        },
+        {
+          "name": "SourceIndexManager",
+          "location": "src/main/java/settingdust/janet/classtransform/SourceIndexManager.java",
+          "responsibility": [
+            "Scan default source root or configured explicit source list into metadata snapshots.",
+            "Compute SHA-256 source hash and metadata fingerprints.",
+            "Provide target-to-metadata lookup and refresh result details."
+          ],
+          "confidence": 1.0
+        }
+      ]
+    },
+    "task_status": {
+      "completed": [
+        "T0-classtransform-isolation-spike",
+        "T1-runtime-contract-tests",
+        "T2-source-index-startup-snapshot",
+        "T3-cache-and-failure-policy",
+        "T4-global-runtime-pipeline",
+        "T5-plugin-init-and-config-wiring",
+        "T6-test-migration-and-regression-suite",
+        "T7-runtime-docs-update",
+        "T8-architecture-and-boundary-review"
+      ],
+      "next": [],
+      "plan": "completed"
+    },
+    "t5_summary": {
+      "status": "completed",
+      "files_changed": [
+        "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java",
+        "src/main/java/settingdust/janet/classtransform/SourceIndexManager.java",
+        "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java",
+        "docs/plan/20260616-lightweight-transformer-manager-pipeline/plan.yaml",
+        "docs/plan/20260616-lightweight-transformer-manager-pipeline/context_envelope.json"
+      ],
+      "verification": [
+        "set JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current && .\\gradlew.bat test --tests *ClassTransformPluginTest --tests *InstrumentationSourceRuntimeTest"
+      ],
+      "notes_for_T6_T7_T8": [
+        "T6 can keep focused plugin lifecycle tests for init scan/no eager compile and configured transformerJavaSources indexing.",
+        "T7 should document transformerJavaSources as an explicit source-list compatibility key and transformerCompileOutputDir as relative to config dir unless absolute path semantics are intentionally changed later.",
+        "T8 should verify T5 did not add live watchers, hot reload, per-loader managers, or wrapper layers."
+      ]
+    },
+    "t6_summary": {
+      "status": "completed",
+      "files_changed": [
+        "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java",
+        "docs/plan/20260616-lightweight-transformer-manager-pipeline/plan.yaml",
+        "docs/plan/20260616-lightweight-transformer-manager-pipeline/context_envelope.json"
+      ],
+      "tests_migrated_or_removed": [
+        "Removed obsolete ClassTransformPluginTest source-set copy helper that walked src/transformers/java; remaining plugin/runtime tests use safe temporary fixture roots.",
+        "Retained RuntimeClassProviderTest only for the narrow scoped class-provider helper, not old per-loader manager ownership.",
+        "Retained RuntimePipelineContractTest and runtime/policy/compiler/scanner tests as PRD behavior regression coverage."
+      ],
+      "coverage_matrix": [
+        "startup scan no eager compile",
+        "explicit rescan only / no hot reload",
+        "lazy compile on target hit",
+        "generated unique transformer binary names",
+        "global manager idempotency and concurrency",
+        "target-loader-only runtime execution",
+        "skip-and-continue compile failure",
+        "config keys and compile output guards",
+        "low-noise logging",
+        "multi-target transformer behavior",
+        "separate compile cache / registration / dispatch keys",
+        "safe fixture roots and protected path content not inspected"
+      ],
+      "verification": [
+        "set JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current && .\\gradlew.bat --no-daemon --max-workers=1 clean test"
+      ],
+      "notes_for_T7_T8": [
+        "T7 can document strict/debug fail-fast as deferred; default skip-and-continue is the tested behavior.",
+        "T8 should use T6 regression evidence from clean test and safe fixture roots; protected transformer content was not read/grepped/diffed/inspected during T6.",
+        "RuntimeClassProvider remains only a scoped helper under the global runtime and is covered by helper tests without preserving old per-loader TransformerManager ownership."
+      ],
+      "blockers_or_notes": [
+        "Plain concurrent Gradle test invocations against the same build directory can conflict; final verification used a single-use daemon with max-workers=1 and passed."
+      ]
+    },
+    "t7_summary": {
+      "status": "completed",
+      "files_changed": [
+        "README.md",
+        "docs/PRD.md",
+        "docs/plan/20260616-lightweight-transformer-manager-pipeline/plan.yaml",
+        "docs/plan/20260616-lightweight-transformer-manager-pipeline/context_envelope.json"
+      ],
+      "docs_updated": [
+        "Runtime docs now describe the global TransformerManager pipeline, startup/explicit re-scan snapshots, lazy compile on target hit, generated unique transformer binary names for loader-domain isolation, separate compile/registration/dispatch keys, compatibility config keys, compile output safety guard, target-loader-only dependencies, skip-and-continue compile failures, deferred strict/debug fail-fast, no hot reload/watcher, and protected path/status-only validation."
+      ],
+      "verification": [
+        "Manual parity check against ClassTransformPlugin, InstrumentationSourceRuntime, RuntimePolicyKeys, docs/PRD.md, and T6 regression summary.",
+        "Did not inspect protected transformer source content."
+      ],
+      "notes_for_T8": [
+        "T8 should review README and PRD against implemented runtime behavior and confirm no docs imply per-loader TransformerManager ownership or live hot reload in MVP."
+      ]
+    },
+    "t8_summary": {
+      "status": "passed",
+      "blocking_findings": [],
+      "closure_recommendation": "Close plan as completed.",
+      "verification": [
+        ".\\\\gradlew.bat test with JAVA_HOME=D:\\\\Applications\\\\Scoop\\\\apps\\\\intellij-jbr25-sdk-jcef\\\\current completed BUILD SUCCESSFUL in 9s per final reviewer.",
+        "AFT scoped diagnostics reported 0 errors and 0 warnings."
+      ],
+      "protected_boundary": [
+        "Protected transformer validation remained path/status/observable only.",
+        "Implementation, tests, and docs do not rely on protected source content."
+      ]
+    },
+    "closure_summary": {
+      "status": "completed",
+      "completed_at": "2026-06-17T15:15:00+08:00",
+      "summary": "All plan tasks T0-T8 are complete; final architecture/boundary review passed with no blocking findings.",
+      "evidence_preserved": [
+        "T8 passed final architecture and protected-boundary review.",
+        ".\\\\gradlew.bat test completed BUILD SUCCESSFUL in 9s with JAVA_HOME=D:\\\\Applications\\\\Scoop\\\\apps\\\\intellij-jbr25-sdk-jcef\\\\current.",
+        "AFT scoped diagnostics: 0 errors / 0 warnings.",
+        "Protected transformer validation was path/status/observable only."
+      ]
+    }
+  }
+}

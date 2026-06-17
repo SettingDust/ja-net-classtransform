@@ -1,0 +1,788 @@
+plan_id: 20260616-lightweight-transformer-manager-pipeline
+objective: 'Align the project with docs/PRD.md: a lightweight global TransformerManager runtime Java transformer pipeline.'
+created_at: '2026-06-17T00:00:00+08:00'
+created_by: gem-planner
+status: completed
+tldr: 'Refactor the current loader-context/provider-heavy runtime into the PRD pipeline: startup scans Java transformer source metadata into a target index, transform events check the index/cache, matching sources compile lazily with the current target ClassLoader plus plugin/ClassTransform visibility, successful bytecode registers into one global TransformerManager, and failures skip only the failed transformer by default. Wave 1 review is reconciled: T0-T3 are complete, and T4 explicitly owns replacing per-loader LoaderTransformContext ownership, per-context TransformerManager state, original binary-name registration, and throw-on-compile-failure behavior. Preserve source-hash-centric cache semantics with target loader identity/context separation and validate the protected transformer only by path/status, never by content.
+
+  A new pre-implementation spike gates the runtime refactor: it must verify ClassTransform registration/loading semantics and choose the minimal loader-domain isolation mechanism that works with one global TransformerManager. MVP invalidation is startup/explicit re-scan snapshot replacement only; there is no live file watching or hot reload.'
+plan_metrics:
+  wave_1_task_count: 4
+  total_dependencies: 13
+  risk_score: high
+quality_warnings:
+  - This is an architecture simplification plan, not an implementation patch; agents must avoid broad rewrites beyond PRD alignment.
+  - The protected transformer path may be checked for existence/status only; do not read, diff, grep, inspect, hash by content in logs, or quote its contents.
+  - Existing runtime tests reflect the prior LoaderTransformContext/RuntimeClassProvider design and should be replaced or simplified rather than mechanically preserved.
+  - Planning/review validation must use safe fixture roots; production runtime may scan configured runtime source roots, but tests/reviews must not inspect protected repository transformer content.
+open_questions:
+  - question: How should strict/debug fail-fast mode be detected in the existing config surface?
+    context: MVP proceeds with default skip-and-continue behavior; strict/debug fail-fast is deferred unless an existing config/debug signal is found without expanding scope.
+    type: nice_to_know
+    affects:
+      - T3-cache-and-failure-policy
+      - T6-test-migration-and-regression-suite
+      - T7-runtime-docs-update
+  - question: Which minimal loader-domain isolation mechanism is compatible with one global TransformerManager?
+    context: 'T0 must verify ClassTransform registration/loading semantics before T4. Candidate outputs are: per-loader-domain defining ClassLoader for compiled transformer classes; generated unique transformer binary names; or a proven scoped provider path. T4 must consume the chosen option, not guess.'
+    type: decision_blocker
+    affects:
+      - T4-global-runtime-pipeline
+      - T6-test-migration-and-regression-suite
+      - T8-architecture-and-boundary-review
+pre_mortem:
+  overall_risk_level: high
+  critical_failure_modes:
+    - scenario: Refactor accidentally keeps per-loader TransformerManager instances under a renamed abstraction.
+      likelihood: medium
+      impact: critical
+      mitigation: T8 reviewer must explicitly trace manager ownership and reject per-loader manager/context resurrection.
+    - scenario: Cache key uses only source hash and reuses compile results across incompatible target loaders.
+      likelihood: medium
+      impact: high
+      mitigation: T3 must define and test a cache key containing source hash/fingerprint plus target loader identity/context.
+    - scenario: One global TransformerManager cannot safely distinguish compiled transformer classes from the same source or duplicate class names across incompatible target loader cache domains.
+      likelihood: medium
+      impact: critical
+      mitigation: T0 must mechanically verify ClassTransform registration/loading semantics and select a minimal concrete isolation mechanism before T4 integrates runtime registration.
+    - scenario: Tests prove ECJ can compile target-loader-only dependencies but runtime cannot define/load/execute the compiled transformer with the same target loader and plugin/ClassTransform visibility.
+      likelihood: medium
+      impact: critical
+      mitigation: T0/T1/T4/T6 must include an execution-time dependency fixture that transforms through the global manager, not just ECJ compile-only coverage.
+    - scenario: Concurrent transform calls for the same target/source/loader double compile or double register the same transformer.
+      likelihood: medium
+      impact: high
+      mitigation: T3/T4 must guard cache/register critical sections and test simultaneous transform calls for single compile/register outcome.
+    - scenario: Compile failure in one transformer aborts all transformers or the full runtime path in default mode.
+      likelihood: medium
+      impact: high
+      mitigation: T3/T6 must add default skip-and-continue tests and a separate strict/debug fail-fast test or documented config blocker.
+    - scenario: Startup does work beyond metadata scan, such as compiling all Java sources or requiring target-only classes.
+      likelihood: medium
+      impact: high
+      mitigation: T1/T4 tests must prove startup scan records metadata only and lazy compile occurs only after target hit.
+    - scenario: Protected transformer content is inspected during validation.
+      likelihood: low
+      impact: critical
+      mitigation: T7/T8 validation allows only path/status checks for src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java.
+  assumptions:
+    - docs/PRD.md is the source of truth for the runtime pipeline and MVP scope.
+    - ECJ compiler and metadata scanner helpers may be reused if they are simplified around the global pipeline.
+    - Runtime source changes take effect only through startup or explicit re-scan snapshot replacement; MVP has no live file watching or hot reload.
+    - Strict/debug fail-fast config is deferred for MVP unless a pre-existing switch is discovered; default behavior must be skip failed transformer and continue.
+    - Build/test validation uses JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current with .\\gradlew.bat.
+coordination_notes:
+  - T0/T1/T2/T3 may run in parallel because they own ClassTransform isolation discovery, tests, source-index simplification, and cache/failure contract respectively.
+  - T4 is the integration choke point; it must consume T0 isolation decision plus the explicit outputs of T1/T2/T3 and should not reopen protected-file or metadata-format decisions.
+  - T6 should delete or rewrite prior-design tests only after T4/T5 establish the new public behavior.
+  - T1 owns the behavior contract and coverage matrix; T6 only migrates/deletes obsolete tests after those contracts are satisfied, avoiding duplicated ownership.
+contracts:
+  - from_task: T0-classtransform-isolation-spike
+    to_task: T4-global-runtime-pipeline
+    interface: ClassTransform loader-domain isolation decision
+    format: 'Spike report in task output/notes naming exactly one chosen mechanism: per-loader-domain defining ClassLoader, generated unique transformer binary names, or proven scoped provider path. Include evidence fixture, unsupported candidates, constraints, and the concrete runtime integration contract for one global TransformerManager.'
+  - from_task: T1-runtime-contract-tests
+    to_task: T4-global-runtime-pipeline
+    interface: Failing PRD runtime contract tests and coverage matrix
+    format: JUnit tests/coverage matrix defining startup scan-only behavior, lazy target-hit compile, multi-target transformer handling, loader-domain cache/register isolation, duplicate transformer class-name isolation, target-loader-only dependency runtime execution, default skip/continue failure behavior, concurrency/idempotency, and protected path-only validation with safe fixture roots.
+  - from_task: T2-source-index-startup-snapshot
+    to_task: T4-global-runtime-pipeline
+    interface: Source metadata snapshot and target index
+    format: In-memory startup/explicit re-scan snapshot exposing transformer class name, one-or-more target class names, source path, source hash/fingerprint, diagnostics status, metadata fingerprint, and target-to-source lookup without compiling source; snapshot replacement is the only invalidation boundary in MVP.
+  - from_task: T3-cache-and-failure-policy
+    to_task: T4-global-runtime-pipeline
+    interface: Separate compile cache, registration, dispatch, and failure contracts
+    format: Compile cache key = source fingerprint + target loader identity/context + compiler visibility domain + metadata fingerprint. Registration key = source fingerprint + target class + loader identity/context + chosen isolation namespace. Transform dispatch key = normalized target class + target loader identity/context lookup against the startup/explicit re-scan snapshot. Default failure marks only the failed transformer skipped with clear source/loader/dependency diagnostics; strict/debug fail-fast remains deferred unless an existing switch is found.
+  - from_task: T4-global-runtime-pipeline
+    to_task: T5-plugin-init-and-config-wiring
+    interface: Runtime constructor/API for plugin wiring
+    format: A lightweight runtime entry point that accepts config paths or prebuilt source snapshot/index, compile output path, one global TransformerManager, compiler/cache policy, and instrumentation transformer install hook; startup construction must not compile transformers.
+  - from_task: T4-global-runtime-pipeline
+    to_task: T6-test-migration-and-regression-suite
+    interface: Observable runtime behavior for regression suite
+    format: 'Executable behavior: startup scan only; normalized target hit checks snapshot dispatch key; cache miss lazy-compiles; successful bytecode loads through T0-selected isolation; registration into one global TransformerManager is idempotent; transform returns changed bytes or null; failures skip failed transformer by default.'
+  - from_task: T5-plugin-init-and-config-wiring
+    to_task: T6-test-migration-and-regression-suite
+    interface: Plugin lifecycle behavior under new runtime
+    format: ClassTransformPlugin.init resolves transformerJavaSources and transformerCompileOutputDir, builds/replaces startup snapshot, constructs the lightweight runtime without eager compile, installs the ClassFileTransformer once, and keeps getTransformers() empty.
+  - from_task: T5-plugin-init-and-config-wiring
+    to_task: T7-runtime-docs-update
+    interface: Implemented plugin config and lifecycle facts
+    format: Docs input listing final config keys/default paths, startup/explicit re-scan snapshot behavior, no live file watching/hot reload, install path, and preserved getTransformers() behavior.
+  - from_task: T6-test-migration-and-regression-suite
+    to_task: T7-runtime-docs-update
+    interface: Validated behavior matrix
+    format: Passing regression matrix covering startup scan-only, lazy compile, multi-target transformers, loader-domain cache/register isolation, duplicate binary names, idempotency/concurrency, target-loader-only runtime execution, default failure skip/continue, and protected fixture-only validation.
+  - from_task: T4-global-runtime-pipeline
+    to_task: T8-architecture-and-boundary-review
+    interface: Runtime implementation review surface
+    format: Final runtime code and tests for global manager dataflow, T0-selected isolation mechanism, separated cache/register/dispatch keys, no per-loader TransformerManager, no complex LoaderContext resurrection, and no eager startup compile.
+  - from_task: T5-plugin-init-and-config-wiring
+    to_task: T8-architecture-and-boundary-review
+    interface: Plugin wiring review surface
+    format: Final ClassTransformPlugin init/config/install behavior, startup/explicit re-scan snapshot creation, no old startup compile path, and empty getTransformers() behavior.
+  - from_task: T6-test-migration-and-regression-suite
+    to_task: T8-architecture-and-boundary-review
+    interface: Regression evidence review surface
+    format: Passing/attempted Gradle test output plus migrated tests demonstrating PRD behavior, safe fixture roots, and absence of protected content inspection.
+  - from_task: T7-runtime-docs-update
+    to_task: T8-architecture-and-boundary-review
+    interface: Documentation review surface
+    format: 'README/docs updates matching implemented behavior: one global manager, T0-selected isolation, separated key semantics, startup/explicit re-scan invalidation only, default failure behavior, and protected path/status-only rule.'
+tasks:
+  - id: T0-classtransform-isolation-spike
+    title: Verify ClassTransform global-manager isolation semantics
+    description: 'Before runtime refactor, run a focused spike/gate that mechanically verifies how ClassTransform registers, loads, and dispatches compiled transformer classes when there is one global TransformerManager but multiple target loader domains. Choose the smallest concrete isolation mechanism compatible with PRD direction: per-loader-domain defining ClassLoader for compiled transformer classes; generated unique transformer binary names; or a proven scoped provider path. Do not implement the full runtime in this task.'
+    wave: 1
+    agent: gem-implementer
+    status: completed
+    covers:
+      - ClassTransform registration semantics
+      - loader-domain isolation decision
+      - global TransformerManager feasibility
+      - compiled transformer class loading gate
+    dependencies: []
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/LoaderTransformContext.java
+        description: Current per-loader manager/register approach; use only as evidence of old behavior, not as the desired architecture.
+      - path: src/main/java/settingdust/janet/classtransform/RuntimeClassProvider.java
+        description: Current ClassTransform IClassProvider shape; evaluate whether a smaller scoped provider path is sufficient.
+      - path: src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java
+        description: Compiled byte output source for spike fixtures.
+      - path: src/test/java/settingdust/janet/classtransform/**/*.java
+        description: Safe test fixture area for mechanical registration/loading probes.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Spike verifies ClassTransform registration/loading semantics with one global TransformerManager and at least two incompatible target loader domains.
+      - 'Spike chooses exactly one minimal isolation mechanism for T4: per-loader-domain defining ClassLoader, generated unique transformer binary names, or proven scoped provider path.'
+      - Spike proves or rejects duplicate transformer binary name safety across loader domains.
+      - Spike proves or rejects multi-target transformer registration/dispatch behavior under the selected mechanism.
+      - Spike output separates compile cache key, registration key, and transform dispatch key responsibilities for the chosen mechanism.
+      - Spike uses safe fixture roots and must not inspect protected transformer content.
+    success_criteria:
+      - T4 has a concrete go/no-go decision and integration contract before runtime refactor begins.
+      - Unsupported candidate mechanisms are recorded with short evidence so implementers do not re-litigate them.
+      - If no candidate works with one global TransformerManager, plan status must become blocked/needs_replan before T4 starts.
+    selected_isolation_mechanism: generated unique transformer binary names
+    spike_notes:
+      - ClassTransform treats transformer identity by binary class name in registeredTransformer and the per-target transformer map; same binary name variants collide.
+      - A scoped provider path helps dependency lookup, but by itself does not prevent same-name transformer registration replacement inside one global TransformerManager.
+      - Per-loader defining ClassLoader is therefore unnecessary for the minimum viable isolation boundary when compiled transformer binaries are namespaced uniquely.
+    tech_stack:
+      - Java
+      - ClassTransform 1.15.0
+      - JUnit 5
+      - isolated ClassLoaders
+    test_coverage: Focused spike fixtures for ClassTransform registration/loading behavior; not full runtime regression coverage.
+    handoff:
+      do_not_reinvestigate:
+        - PRD preserves one global TransformerManager; do not solve by introducing per-loader managers.
+        - Candidate mechanisms are constrained to per-loader-domain defining ClassLoader, generated unique transformer binary names, or proven scoped provider path.
+        - Protected transformer content is off limits; use safe generated/test fixtures only.
+      required_test_first: Create minimal safe fixtures that register two loader-domain variants through one global TransformerManager before touching production runtime.
+      target_files:
+        - src/test/java/settingdust/janet/classtransform/**/*.java
+        - src/main/java/settingdust/janet/classtransform/RuntimeClassProvider.java
+        - src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java
+      minimal_change: Spike only; production runtime changes wait for T4 after the gate decision.
+      acceptance_checks:
+        - set "JAVA_HOME=D:\Applications\Scoop\apps\intellij-jbr25-sdk-jcef\current" && .\gradlew.bat test --tests "*ClassTransform*"
+  - id: T1-runtime-contract-tests
+    title: Establish PRD-first runtime contract tests
+    description: 'Add or reshape tests that describe the lightweight global pipeline before integration: startup metadata scan only, lazy compile on target hit, target-loader-only dependency resolution, one global manager behavior, default compile failure skip/continue, strict/debug fail-fast contract, and protected transformer path-only validation.
+
+'
+    wave: 1
+    agent: gem-implementer
+    status: completed
+    covers:
+      - startup scan contract
+      - lazy compile contract
+      - loader-aware registration contract
+      - runtime dependency execution
+      - concurrency contract
+      - failure behavior
+      - protected path-only validation
+    dependencies: []
+    conflicts_with: []
+    context_files:
+      - path: docs/PRD.md
+        description: Source of truth for MVP requirements, pipeline, cache/lazy semantics, and failure behavior.
+      - path: src/test/java/settingdust/janet/classtransform/InstrumentationSourceRuntimeTest.java
+        description: Existing tests likely encode prior runtime shape and should be replaced/simplified around PRD behavior.
+      - path: src/test/java/settingdust/janet/classtransform/RuntimeClassProviderTest.java
+        description: Existing tests likely encode provider-heavy design and should not force preserving that abstraction.
+      - path: src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        description: Main plugin lifecycle and integration test area.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Startup scans source metadata but does not eagerly compile all transformers.
+      - Only target hits trigger lazy compile.
+      - Same transformer source can be compiled under two incompatible target loaders without sharing compile/register state.
+      - Duplicate transformer class names from different loader cache domains are isolated or namespaced and do not collide in the global manager.
+      - Repeated hits for the same source/target/loader are idempotent and do not double-register.
+      - Concurrent transform calls for the same source/target/loader do not double-compile or double-register.
+      - Target-loader-only dependency support is verified through runtime transform execution, not only ECJ compilation.
+      - Compile failure default is skip failed transformer, clear log, continue others.
+      - Strict/debug fail-fast is explicitly deferred unless an existing config/debug signal is available; default skip/continue remains required.
+      - Protected transformer validation does not scan/read/diff/grep/inspect src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java content; tests use safe fixture roots.
+    success_criteria:
+      - New tests fail against the old per-loader/context behavior where it violates PRD semantics.
+      - Tests use safe generic fixtures such as example.Target and example.TargetTransformer.
+      - T1 produces or encodes the coverage matrix T6 must satisfy before deleting old architecture tests.
+      - Tests never assert on protected transformer contents; only path existence/status is allowed if needed.
+    tech_stack:
+      - Java 8-compatible production code
+      - JUnit 5
+      - Gradle
+    test_coverage: Contract and regression tests for the runtime pipeline.
+    implementation_notes:
+      - Added src/test/java/settingdust/janet/classtransform/RuntimePipelineContractTest.java as the focused PRD behavior contract class.
+      - Existing tests were intentionally left intact for T6 migration/pruning.
+      - Contracts use safe temporary fixture roots and local helper abstractions, not protected transformer content or T4 runtime implementation details.
+      - T0 isolation result is encoded as generated unique transformer binary names in the contract helper.
+      - Strict/debug fail-fast remains deferred; default skip-and-continue is covered.
+    handoff:
+      do_not_reinvestigate:
+        - docs/PRD.md lines 15-103 define the required behavior.
+        - User explicitly forbids scanning/reading/diffing/grepping/inspecting the protected transformer content.
+      required_test_first: Add failing PRD contract tests and coverage matrix before broad runtime refactoring.
+      target_files:
+        - src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        - src/test/java/settingdust/janet/classtransform/InstrumentationSourceRuntimeTest.java
+        - src/test/java/settingdust/janet/classtransform/RuntimeClassProviderTest.java
+        - src/test/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompilerTest.java
+      minimal_change: Prefer behavior-level fixtures over tests tied to internal class names.
+      acceptance_checks:
+        - set "JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current" && .\\gradlew.bat test
+  - id: T2-source-index-startup-snapshot
+    title: Simplify source index to startup metadata snapshot
+    description: Refactor SourceIndexManager and metadata usage into a startup-oriented source metadata scan and target index. Keep source hash/fingerprint and diagnostics, but remove any hot-reload expectations from the MVP path unless needed for explicit restart/re-scan tests.
+    wave: 1
+    agent: gem-code-simplifier
+    status: completed
+    covers:
+      - source metadata scan
+      - target index
+      - source hash
+      - diagnostics
+      - no eager compile
+    dependencies: []
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/SourceIndexManager.java
+        description: Existing scan/refresh/snapshot/fingerprint logic; keep useful index/hash pieces and simplify around startup scan semantics.
+      - path: src/main/java/settingdust/janet/classtransform/metadata/TransformerSourceMetadataScanner.java
+        description: Existing Java source metadata scanner for target names and diagnostics.
+      - path: src/main/java/settingdust/janet/classtransform/metadata/*.java
+        description: Metadata DTO/index classes that can be reused by the lightweight pipeline.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Scans configured transformer source root recursively for .java files.
+      - Reads transformer class name, target class names, source path, source hash/fingerprint, and diagnostics.
+      - Builds target class to transformer metadata index.
+      - Source changes are observed only through startup or explicit re-scan snapshot replacement; no live file watching or hot reload in MVP.
+    success_criteria:
+      - SourceIndexManager API consumed by runtime exposes target lookup without compile side effects.
+      - Existing scanner tests still cover deterministic ordering and unsupported metadata diagnostics.
+      - No protected source file content is read specifically for validation.
+    tech_stack:
+      - Java
+      - JUnit 5
+    test_coverage: Metadata scanner/index tests for deterministic target lookup, diagnostics, and source hash changes.
+    handoff:
+      do_not_reinvestigate:
+        - Existing TransformerSourceMetadataScanner already extracts string @CTransformer/@Mixin target metadata.
+        - PRD accepts startup/explicit re-scan for source add/delete/retarget changes; no live file watching or hot reload is required.
+      required_test_first: Preserve or add tests for target index lookup and startup/explicit re-scan snapshot replacement semantics.
+      target_files:
+        - src/main/java/settingdust/janet/classtransform/SourceIndexManager.java
+        - src/main/java/settingdust/janet/classtransform/metadata/TransformerSourceMetadataScanner.java
+        - src/main/java/settingdust/janet/classtransform/metadata/TransformerSourceIndex.java
+        - src/main/java/settingdust/janet/classtransform/metadata/TransformerSourceMetadata.java
+        - src/test/java/settingdust/janet/classtransform/TransformerSourceMetadataScannerTest.java
+      minimal_change: Keep the existing metadata DTOs if they fit; remove only refresh/hot-reload complexity not needed by PRD.
+      acceptance_checks:
+        - set "JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current" && .\\gradlew.bat test --tests "*TransformerSourceMetadataScannerTest*"
+  - id: T3-cache-and-failure-policy
+    title: Define loader-aware compile cache and failure policy
+    description: 'Introduce the minimal data structures and policy helpers needed for source-hash-centric lazy compile caching while distinguishing target loader identity/context. Define the global-manager registration contract: registered key = source fingerprint + target class + loader identity/context; duplicate behavior; same source under different loaders; duplicate class names; compiled class isolation/namespacing per loader cache domain. Encode default skip-and-continue compile failure behavior; strict/debug fail-fast is deferred unless an existing config/debug signal is found.'
+    wave: 1
+    agent: gem-implementer
+    status: completed
+    covers:
+      - source-hash cache key
+      - target loader context
+      - registration key
+      - compiled class isolation
+      - duplicate/idempotency policy
+      - concurrency policy
+      - compile failure policy
+    dependencies: []
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/LoaderTransformContext.java
+        description: Existing batch key and compile failure behavior; migrate useful logic without keeping per-loader context ownership.
+      - path: src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java
+        description: Existing ECJ ClassLoader-aware compiler to reuse for target-loader dependency resolution.
+      - path: src/main/java/settingdust/janet/classtransform/compile/EcjCompilationResult.java
+        description: Existing diagnostics/bytecode result object.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Cache key is not only source hash; it distinguishes target loader identity/context.
+      - Registered key is source fingerprint + target class + loader identity/context.
+      - Same source compiled for incompatible target loaders produces separate cache/register domains.
+      - Duplicate transformer class names across loader domains are isolated or namespaced and cannot collide in global registration.
+      - Repeated registration for the same registered key is idempotent.
+      - Concurrent requests for the same registered key cannot double-compile or double-register.
+      - Cache invalidates on startup/explicit re-scan snapshot change when source hash, target mapping, or diagnostics status changes; no live file watching or hot reload is required.
+      - ECJ resolution includes current target loader plus plugin/ClassTransform visibility.
+      - Default compile failure skips failed transformer, logs source/loader/dependency diagnostics clearly, and continues other transformers.
+      - Strict/debug fail-fast is deferred unless an existing config/debug signal is found; default skip/continue is the MVP behavior.
+    success_criteria:
+      - Unit tests prove two loaders with the same source hash do not share incompatible compile results.
+      - Unit tests prove duplicate class names and repeated hits follow the idempotent loader-domain registration contract.
+      - Unit tests prove concurrent same-key requests result in at most one compile/register action.
+      - Unit tests prove one failed transformer does not block another matching transformer in default mode.
+      - Strict/debug fail-fast is documented as deferred unless implemented from an existing config/debug signal without expanding scope.
+    tech_stack:
+      - Java
+      - ECJ 3.46.0
+      - ClassLoader-aware compilation
+      - JUnit 5
+    test_coverage: Cache key isolation, compile result reuse, failure policy, diagnostics text.
+    implementation_notes:
+      - Added immutable value objects for compile cache key, registration key, transform dispatch key, and compiler visibility domain.
+      - Compile cache key remains source fingerprint + target loader identity/context + compiler visibility domain + metadata fingerprint.
+      - Registration key remains source fingerprint + normalized target class + target loader identity/context + generated unique transformer binary namespace.
+      - Transform dispatch key remains normalized target class + target loader identity/context for lookup against startup/explicit re-scan snapshots.
+      - Added a keyed once helper proving same-key concurrent registration/compile work is idempotent without introducing per-loader managers.
+      - Default failure policy returns skip-and-continue diagnostics containing source, loader, compile key, and ECJ diagnostics; strict/debug fail-fast remains deferred.
+      - Runtime integration of these contracts is deferred to T4; this task intentionally did not implement loader-domain isolation mechanics.
+    verification:
+      - .\gradlew.bat test --tests "*CacheAndFailurePolicyTest*"
+      - .\gradlew.bat test --tests "*EcjClassLoaderCompilerTest*"
+    output_files:
+      - src/main/java/settingdust/janet/classtransform/RuntimePolicyKeys.java
+      - src/main/java/settingdust/janet/classtransform/CompileFailurePolicy.java
+      - src/main/java/settingdust/janet/classtransform/KeyedOnce.java
+      - src/test/java/settingdust/janet/classtransform/CacheAndFailurePolicyTest.java
+    handoff:
+      do_not_reinvestigate:
+        - PRD line 24 and lines 82-88 require loader/context dimensions in cache semantics.
+        - Critic-required registration contract is registered key = source fingerprint + target class + loader identity/context, with idempotent same-key behavior.
+        - Existing EcjClassLoaderCompiler accepts a list of ClassLoaders and should remain the compile backend unless tests prove insufficient.
+      required_test_first: Add cache-key and compile-failure policy tests before integrating into runtime.
+      target_files:
+        - src/main/java/settingdust/janet/classtransform/LoaderTransformContext.java
+        - src/main/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompiler.java
+        - src/main/java/settingdust/janet/classtransform/compile/EcjCompilationResult.java
+        - src/test/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompilerTest.java
+      minimal_change: Prefer small immutable key/policy types over new manager layers.
+      acceptance_checks:
+        - set "JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current" && .\\gradlew.bat test --tests "*EcjClassLoaderCompilerTest*"
+  - id: T4-global-runtime-pipeline
+    title: Replace per-loader runtime with global TransformerManager pipeline
+    description: 'Implement the PRD runtime flow in a lightweight runtime class: on transform, normalize target name, check target index, resolve cache domain for the target loader, lazily compile matching source units, register successful transformer bytecode into one global TransformerManager, invoke TransformerManager.transform, and return transformed bytes or null. This task explicitly replaces the Wave 1 review findings still present in the old runtime: per-loader LoaderTransformContext ownership, per-context TransformerManager state, original transformer binary-name registration, and throw-on-compile-failure behavior. Remove LoaderTransformContext/RuntimeClassProvider as runtime ownership concepts if their responsibilities can be reduced to small scoped helpers.
+
+      Before implementing registration/loading, consume T0''s selected isolation mechanism. Keep compile cache key, registration key, and transform dispatch key separate in code and tests.'
+    wave: 2
+    agent: gem-code-simplifier
+    status: completed
+    covers:
+      - single global TransformerManager
+      - loader-domain registration
+      - compiled class loading
+      - lazy compile
+      - runtime dependency execution
+      - concurrency safety
+      - transform execution
+      - old-context migration
+    dependencies:
+      - T0-classtransform-isolation-spike
+      - T1-runtime-contract-tests
+      - T2-source-index-startup-snapshot
+      - T3-cache-and-failure-policy
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java
+        description: Existing ClassFileTransformer entry point; likely target for replacement or simplification.
+      - path: src/main/java/settingdust/janet/classtransform/LoaderTransformContext.java
+        description: Prior per-loader manager/context design to dismantle or shrink.
+      - path: src/main/java/settingdust/janet/classtransform/RuntimeClassProvider.java
+        description: Prior provider-heavy design; keep only scoped class-byte lookup if ClassTransform needs it.
+      - path: src/main/java/settingdust/janet/classtransform/SourceIndexManager.java
+        description: Startup target index consumed by runtime.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Only one global TransformerManager exists as registration/execution center.
+      - No per-loader TransformerManager or complex LoaderContext abstractions remain in MVP.
+      - Startup does not eagerly compile all transformers.
+      - Lazy compile occurs only on target hit.
+      - Source transformer can reference target-loader-only dependencies.
+      - Compiled transformer classes are defined/loaded with access to target loader classes plus plugin/ClassTransform APIs during execution.
+      - Same source compiled under two incompatible target loaders can be registered/executed by one global manager without cross-loader class leakage.
+      - Duplicate transformer class names from different loader domains do not collide.
+      - Same-key repeated and concurrent transform calls are idempotent and do not double compile/register.
+      - Transform returns changed bytes or null according to TransformerManager result.
+      - Runtime uses the T0-selected loader-domain isolation mechanism without introducing per-loader TransformerManager instances.
+      - Compile cache key, registration key, and transform dispatch key are distinct concepts in implementation/tests.
+      - A transformer declaring multiple targets can compile once per compatible loader-domain cache entry and dispatch/register for each target safely.
+    success_criteria:
+      - Architecture review can trace the direct dataflow: source metadata scan -> target index -> target hit -> cache -> lazy compile -> global manager register -> transform.
+      - Runtime tests prove no compile happens for non-target classes.
+      - Runtime tests prove registration is not duplicated unsafely across repeated hits.
+      - Runtime tests prove execution-time target-loader-only dependency visibility, not just compile-time ECJ resolution.
+    tech_stack:
+      - Java instrumentation
+      - ClassTransform 1.15.0
+      - ECJ 3.46.0
+    test_coverage: Integration-style tests with fake/recording Instrumentation and isolated ClassLoaders.
+    implementation_notes:
+      - Replaced LoaderTransformContext by moving lazy compile/register/dispatch directly into InstrumentationSourceRuntime.
+      - InstrumentationSourceRuntime now owns exactly one global TransformerManager and rebuilds it only when registering successful generated transformer bytecode or replacing the explicit source snapshot.
+      - RuntimeClassProvider was narrowed to scoped in-flight target/compiled bytes plus source/compiled output/plugin/system lookup; observed-loader enumeration was removed.
+      - T0 selected generated unique transformer binary names; T4 rewrites each compiled transformer primary type to a deterministic generated binary namespace derived from loader-aware compile key data.
+      - Runtime uses RuntimePolicyKeys compile cache keys, registration keys, and dispatch keys as distinct concepts.
+      - Default compile failures now use CompileFailurePolicy skip-and-continue diagnostics; invalid or unresolved transformer sources no longer fail the whole transform path by default.
+      - Source changes still require startup or explicit rescan; compile keys use the active snapshot hash rather than live file hash.
+    verification:
+      - .\gradlew.bat test --tests "*RuntimePipelineContractTest*" --tests "*InstrumentationSourceRuntimeTest*" --tests "*ClassTransformPluginTest*" --tests "*RuntimeClassProviderTest*" --tests "*CacheAndFailurePolicyTest*" --tests "*EcjClassLoaderCompilerTest*" --tests "*TransformerSourceMetadataScannerTest*"
+    output_files:
+      - src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java
+      - src/main/java/settingdust/janet/classtransform/RuntimeClassProvider.java
+      - src/main/java/settingdust/janet/classtransform/SourceIndexManager.java
+      - src/test/java/settingdust/janet/classtransform/InstrumentationSourceRuntimeTest.java
+      - src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+      - src/test/java/settingdust/janet/classtransform/RuntimeClassProviderTest.java
+    removed_files:
+      - src/main/java/settingdust/janet/classtransform/LoaderTransformContext.java
+    handoff:
+      do_not_reinvestigate:
+        - ClassTransformPlugin.init currently creates SourceIndexManager and InstrumentationSourceRuntime.
+        - LoaderTransformContext currently owns per-loader TransformerManager; this conflicts with PRD MVP philosophy.
+        - RuntimeClassProvider currently mixes source root, compiled output, observed loaders, and scoped class bytes; only preserve behavior needed for global manager execution.
+        - T3 owns the loader-aware registered key/idempotency/isolation contract; consume it directly rather than inventing a new loader context.
+        - T0 owns the ClassTransform isolation decision; T4 must implement the chosen mechanism and must not silently choose another.
+        - Wave 1 review findings about per-loader contexts, per-context manager ownership, original binary-name registration, and throw-on-compile-failure are classified as T4 replacement scope, not start blockers.
+      required_test_first: Use T1 failing contract tests before changing runtime ownership.
+      target_files:
+        - src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java
+        - src/main/java/settingdust/janet/classtransform/LoaderTransformContext.java
+        - src/main/java/settingdust/janet/classtransform/RuntimeClassProvider.java
+        - src/main/java/settingdust/janet/classtransform/SourceIndexManager.java
+        - src/main/java/settingdust/janet/classtransform/compile/*.java
+        - src/test/java/settingdust/janet/classtransform/InstrumentationSourceRuntimeTest.java
+        - src/test/java/settingdust/janet/classtransform/RuntimeClassProviderTest.java
+      minimal_change: Delete or collapse abstractions only when their responsibilities are replaced by direct dataflow helpers; do not introduce a new LoaderContext under another name.
+      acceptance_checks:
+        - set "JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current" && .\\gradlew.bat test
+  - id: T5-plugin-init-and-config-wiring
+    title: Wire plugin init to the lightweight pipeline
+    description: Update ClassTransformPlugin.init so it resolves source root/output config, performs startup metadata scan/index creation, constructs the global runtime pipeline, and installs the ClassFileTransformer. Keep getTransformers() empty and keep config path behavior stable.
+    wave: 3
+    agent: gem-implementer
+    status: completed
+    covers:
+      - PluginEntry init
+      - config paths
+      - instrumentation install
+      - global runtime construction
+    dependencies:
+      - T4-global-runtime-pipeline
+    conflicts_with: []
+    context_files:
+      - path: src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+        description: Current PluginEntry implementation and config path resolution.
+      - path: src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java
+        description: Runtime object installed by init.
+      - path: src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        description: Plugin init/path behavior tests.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Plugin init creates the source metadata index and global runtime without compiling all sources.
+      - getTransformers() remains empty.
+      - Existing transformer source root and compile output config behavior remains compatible unless PRD requires otherwise.
+      - Instrumentation install uses the lightweight runtime transformer.
+      - MVP invalidation is startup/explicit re-scan snapshot replacement only; plugin wiring does not add live file watching or hot reload.
+    success_criteria:
+      - Plugin lifecycle tests pass with fake/recording Instrumentation.
+      - No old startup compile path remains reachable.
+    tech_stack:
+      - ja-netfilter PluginEntry API
+      - Java Instrumentation
+      - Gradle
+    test_coverage: Plugin init config/path and install behavior.
+    handoff:
+      do_not_reinvestigate:
+        - ClassTransformPlugin.resolveTransformerSourceRoot defaults to config-dir/transformers.
+        - ClassTransformPlugin.resolveCompileOutputDir defaults to config-dir/transformers/.compiled.
+      required_test_first: Add/keep tests proving init scans but does not compile.
+      target_files:
+        - src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java
+        - src/main/java/settingdust/janet/classtransform/InstrumentationSourceRuntime.java
+        - src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+      minimal_change: Keep public plugin metadata and config keys stable.
+      acceptance_checks:
+        - set "JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current" && .\\gradlew.bat test --tests "*ClassTransformPluginTest*"
+    implementation_notes:
+      - ClassTransformPlugin.init resolves transformerJavaSources and transformerCompileOutputDir before constructing the runtime.
+      - Startup creates a SourceIndexManager snapshot and installs InstrumentationSourceRuntime without eager ECJ compilation.
+      - Configured compile output is rejected when it contains configured Java source inputs.
+  - id: T6-test-migration-and-regression-suite
+    title: Replace prior-design tests with pipeline regression suite
+    description: 'Remove or rewrite tests that enforce the old RuntimeClassProvider/LoaderTransformContext architecture and consolidate coverage around PRD behavior: startup scan, target index, lazy compile, target-loader-only dependencies, separate compile cache/registration/dispatch key semantics, multi-target transformers, cache isolation, default failure skip, strict/debug fail-fast, global manager registration, and precompiled fallback if still supported.
+
+'
+    wave: 4
+    agent: gem-implementer
+    status: completed
+    covers:
+      - test migration
+      - regression coverage
+      - protected path-only checks
+      - build validation
+    dependencies:
+      - T4-global-runtime-pipeline
+      - T5-plugin-init-and-config-wiring
+    conflicts_with: []
+    context_files:
+      - path: src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        description: Main integration test file.
+      - path: src/test/java/settingdust/janet/classtransform/InstrumentationSourceRuntimeTest.java
+        description: Prior runtime test area to rewrite around global pipeline.
+      - path: src/test/java/settingdust/janet/classtransform/RuntimeClassProviderTest.java
+        description: Prior provider test area; likely delete or collapse into scoped helper tests if such helper remains.
+      - path: src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java
+        description: Logging behavior coverage relevant to clear compile failure logs.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Prior complex per-loader/provider design tests no longer block PRD simplification.
+      - T1 coverage matrix is satisfied before obsolete architecture tests are deleted.
+      - Regression suite covers cache isolation by target loader identity/context.
+      - Regression suite covers same source compiled under two incompatible target loaders and transformed by one global manager.
+      - Regression suite covers duplicate class names, repeated hits, and concurrent same-key transform calls without double compile/register.
+      - Regression suite covers target-loader-only dependency runtime execution, not only ECJ compilation.
+      - Regression suite covers default compile failure skip and clear logs.
+      - Strict/debug fail-fast remains documented as deferred unless implemented from an existing config/debug signal.
+      - Protected transformer validation is path-only.
+      - Regression suite covers separate compile cache key, registration key, and transform dispatch key semantics.
+      - Regression suite covers a transformer with multiple targets.
+      - MVP invalidation coverage is startup/explicit re-scan snapshot replacement only; tests do not expect live file watching or hot reload.
+    success_criteria:
+      - set "JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current" && .\\gradlew.bat clean test passes.
+      - Test names and failure messages identify metadata, cache, compile, registration, or transform stage failures.
+    tech_stack:
+      - JUnit 5
+      - Gradle
+      - Java instrumentation test doubles
+    test_coverage: Full behavior suite for the MVP runtime pipeline.
+    handoff:
+      do_not_reinvestigate:
+        - Current RuntimeClassProviderTest and InstrumentationSourceRuntimeTest were called out as likely replacement/simplification targets.
+        - Protected transformer content is off limits; use safe fixture source roots for all scanner/compiler/runtime tests.
+      required_test_first: Keep the T1 contract tests as the migration target; delete old tests only when replacement behavior is covered.
+      target_files:
+        - src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+        - src/test/java/settingdust/janet/classtransform/InstrumentationSourceRuntimeTest.java
+        - src/test/java/settingdust/janet/classtransform/RuntimeClassProviderTest.java
+        - src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java
+        - src/test/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompilerTest.java
+      minimal_change: Prefer deleting obsolete architecture tests over contorting the implementation to satisfy them.
+      acceptance_checks:
+        - set "JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current" && .\\gradlew.bat clean test
+    implementation_notes:
+      - Migrated ClassTransformPluginTest away from repository transformer source-set copying so regression fixtures remain safe temporary Java sources and do not inspect protected transformer content.
+      - Kept RuntimePipelineContractTest as the T1 PRD behavior matrix for startup scan-only, lazy compile, generated unique names, loader-domain isolation, duplicate name isolation, multi-target registration, idempotency/concurrency, target-loader-only runtime execution, and default skip-and-continue failure.
+      - Kept RuntimeClassProviderTest only as scoped helper coverage for in-flight target bytes, plugin/target-loader lookup priority, compiled output fallback, and defensive getAllClasses behavior; it no longer encodes per-loader TransformerManager ownership.
+      - Kept LoggingVerbosityTest as low-noise logging and compile-failure diagnostic guard coverage.
+      - Strict/debug fail-fast remains deferred; default skip-and-continue behavior is covered by contract, policy, and runtime/plugin tests.
+    verification:
+      - set JAVA_HOME=D:\Applications\Scoop\apps\intellij-jbr25-sdk-jcef\current && .\gradlew.bat --no-daemon --max-workers=1 clean test
+    output_files:
+      - src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java
+      - src/test/java/settingdust/janet/classtransform/RuntimePipelineContractTest.java
+      - src/test/java/settingdust/janet/classtransform/InstrumentationSourceRuntimeTest.java
+      - src/test/java/settingdust/janet/classtransform/RuntimeClassProviderTest.java
+      - src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java
+      - src/test/java/settingdust/janet/classtransform/CacheAndFailurePolicyTest.java
+      - src/test/java/settingdust/janet/classtransform/compile/EcjClassLoaderCompilerTest.java
+      - src/test/java/settingdust/janet/classtransform/TransformerSourceMetadataScannerTest.java
+  - id: T7-runtime-docs-update
+    title: Update runtime authoring and migration docs
+    description: Update README or relevant docs to describe the PRD-aligned pipeline, source metadata scan at startup/explicit re-scan, lazy compile on target hit, source-hash plus loader-context cache semantics, loader-domain registration/isolation, default failure skip behavior, deferred strict/debug fail-fast unless implemented, startup/explicit re-scan-only invalidation with no live file watching or hot reload, and migration away from per-loader manager concepts.
+    wave: 5
+    agent: gem-documentation-writer
+    status: completed
+    covers:
+      - README update
+      - runtime authoring docs
+      - migration notes
+    dependencies:
+      - T5-plugin-init-and-config-wiring
+      - T6-test-migration-and-regression-suite
+    conflicts_with: []
+    context_files:
+      - path: README.md
+        description: Current runtime authoring and deferred compilation documentation.
+      - path: docs/PRD.md
+        description: Source of truth; should not require PRD updates unless implementation changes scope.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Docs describe one global TransformerManager as the center.
+      - Docs state startup scans metadata but does not compile all sources.
+      - Docs state source changes require startup or explicit re-scan snapshot replacement in MVP; no live file watching or hot reload.
+      - Docs state cache differentiates target loader identity/context.
+      - Docs state compiled transformer registration is loader-domain isolated and idempotent for repeated hits.
+      - Docs state strict/debug fail-fast is deferred unless the implementation exposes an existing supported switch.
+      - Docs warn that protected transformer validation should be path/status-only if mentioned.
+      - Docs distinguish compile cache key, registration key, and transform dispatch key at a practical level.
+      - Docs mention multi-target transformer behavior if implemented/tested.
+    success_criteria:
+      - README matches implemented config keys and tested behavior.
+      - No docs imply per-loader TransformerManagers are part of MVP.
+    task_type: update
+    audience: developers
+    coverage_matrix:
+      - pipeline flow
+      - authoring workflow
+      - cache/lazy semantics
+      - loader-domain registration
+      - failure behavior
+      - migration notes
+      - protected validation rule
+    handoff:
+      do_not_reinvestigate:
+        - docs/PRD.md already contains the accepted product requirements; do not rewrite it unless implementation scope changes.
+      required_test_first: Not applicable; docs follow implemented behavior.
+      target_files:
+        - README.md
+        - docs/PRD.md
+      minimal_change: Update existing sections; avoid duplicating the entire PRD.
+      acceptance_checks:
+        - Manually compare README claims against T6 passing tests and docs/PRD.md.
+    completion_summary:
+      docs_changed:
+        - README.md
+        - docs/PRD.md
+        - docs/plan/20260616-lightweight-transformer-manager-pipeline/plan.yaml
+        - docs/plan/20260616-lightweight-transformer-manager-pipeline/context_envelope.json
+      notes:
+        - README now documents one global TransformerManager, startup/explicit-rescan snapshot semantics, lazy target-hit compilation, generated binary-name loader-domain isolation, config keys, compile output guard, target-loader-only dependency behavior, default skip-and-continue failure behavior, deferred strict/debug fail-fast, no watcher/hot reload, and protected path/status-only validation.
+        - docs/PRD.md was updated only with implemented facts and compatibility notes, not a scope rewrite.
+      verification:
+        - Manual parity check against implemented runtime files and T6 regression summary; no protected transformer content inspected.
+  - id: T8-architecture-and-boundary-review
+    title: Review architecture simplification and protected boundary
+    description: Perform a final focused review after implementation. Verify the runtime is truly a lightweight global TransformerManager dataflow, not the old per-loader/context architecture renamed; verify loader-domain registration/isolation/idempotency, cache/failure semantics, runtime target-loader dependency support, concurrency tests, docs, and protected transformer path-only validation. Review must confirm T0 gate evidence was consumed and no unapproved isolation mechanism was substituted.
+    wave: 6
+    agent: gem-reviewer
+    status: completed
+    covers:
+      - architecture simplification review
+      - cache review
+      - failure behavior review
+      - protected path boundary
+      - docs/test consistency
+    dependencies:
+      - T4-global-runtime-pipeline
+      - T5-plugin-init-and-config-wiring
+      - T6-test-migration-and-regression-suite
+      - T7-runtime-docs-update
+    conflicts_with: []
+    context_files:
+      - path: docs/PRD.md
+        description: Review baseline for requirements.
+      - path: src/main/java/settingdust/janet/classtransform/**/*.java
+        description: Runtime, index, cache, compiler, and plugin code under review.
+      - path: src/test/java/settingdust/janet/classtransform/**/*.java
+        description: Test suite under review.
+      - path: README.md
+        description: Runtime docs under review.
+      - path: src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java
+        description: Protected path; review may only verify path/status, never content.
+    flags:
+      flaky: false
+      retries_used: 0
+      requires_design_validation: false
+    acceptance_criteria:
+      - Reviewer confirms there is exactly one global TransformerManager registration/execution center.
+      - Reviewer confirms no complex LoaderContext/per-loader TransformerManager MVP remains.
+      - Reviewer confirms registered key = source fingerprint + target class + loader identity/context and repeated hits are idempotent.
+      - Reviewer confirms duplicate transformer class names and same source across incompatible loaders are isolated by loader cache domain.
+      - Reviewer confirms startup does not eagerly compile all transformers.
+      - Reviewer confirms target-loader-only dependency support is tested through runtime execution, not only ECJ compile resolution.
+      - Reviewer confirms simultaneous transform calls for same source/target/loader cannot double compile/register.
+      - Reviewer confirms compile failure default skip/continue is tested and strict/debug fail-fast is either implemented from an existing switch or documented as deferred.
+      - Reviewer confirms protected transformer content was not scanned/read/diffed/grepped/inspected.
+      - Reviewer confirms T0 selected isolation mechanism is implemented or explicitly blocked before runtime approval.
+      - Reviewer confirms compile cache key, registration key, and transform dispatch key are separated.
+      - Reviewer confirms multi-target transformer behavior is accepted or explicitly documented as unsupported with PRD-compatible rationale.
+      - Reviewer confirms validation used safe fixture roots; production runtime may scan configured runtime source roots, but review did not inspect protected repository source content.
+    success_criteria:
+      - Review returns approve or blocking findings with file/line references.
+      - set "JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current" && .\\gradlew.bat build passes or failures are documented as blocking.
+    requires_review: true
+    review_depth: full
+    review_security_sensitive: true
+    handoff:
+      do_not_reinvestigate:
+        - The review target is PRD alignment and architecture simplification, not feature expansion.
+      required_test_first: Not applicable to review.
+      target_files:
+        - src/main/java/settingdust/janet/classtransform/**/*.java
+        - src/test/java/settingdust/janet/classtransform/**/*.java
+        - README.md
+        - docs/PRD.md
+      minimal_change: Review only; do not implement fixes in this task.
+      acceptance_checks:
+        - set "JAVA_HOME=D:\\Applications\\Scoop\\apps\\intellij-jbr25-sdk-jcef\\current" && .\\gradlew.bat build
+    completion_summary:
+      result: passed
+      blocking_findings: []
+      closure_recommendation: Close plan as completed.
+      evidence:
+        - .\gradlew.bat test with JAVA_HOME=D:\Applications\Scoop\apps\intellij-jbr25-sdk-jcef\current completed BUILD SUCCESSFUL in 9s.
+        - AFT scoped diagnostics reported 0 errors and 0 warnings.
+        - Protected transformer validation remained path/status/observable only; implementation, tests, and docs did not rely on protected source content.
+reviewer_focus:
+  - Single global TransformerManager ownership and registration flow
+  - Removal/collapse of LoaderTransformContext and RuntimeClassProvider complexity
+  - Startup scan-only behavior and lazy target-hit compile
+  - Source-hash plus target-loader/context cache semantics
+  - Loader-domain registration key, duplicate class-name isolation, idempotent repeated hits, and concurrency safety
+  - Target-loader-only dependency resolution through ECJ and runtime execution through the global manager
+  - Default skip/continue compile failure behavior and deferred-or-existing strict/debug fail-fast handling
+  - Protected transformer path/status-only validation boundary with no scanner/grep/diff/read of protected content
+  - Tests replacing prior complex design without losing behavior coverage
+  - T0 ClassTransform isolation spike evidence and selected mechanism consumption
+  - Separation of compile cache key, registration key, and transform dispatch key
+  - Multi-target transformer compile/register/dispatch behavior
+  - Startup/explicit re-scan-only invalidation with no live file watching or hot reload
+  - Safe fixture roots for tests/reviews while production may scan configured runtime source roots
+prd_update_recommended: false

@@ -1,0 +1,93 @@
+{
+  "context_envelope": {
+    "meta": {
+      "plan_id": "20260616-classloader-aware-ecj-deferred-compile",
+      "created_at": "2026-06-16T00:00:00+08:00",
+      "last_updated": "2026-06-16T00:00:00+08:00",
+      "version": 2,
+      "source": ["user-provided objective/task_definition", "codebase-memory-mcp", "local file inspection"]
+    },
+    "scope": {
+      "purpose": ["Reusable implementation context for future agents.", "Avoid re-discovery of current BatchCompiler lifecycle and approved deferred-compile architecture."],
+      "applies_to": ["ja-netfilter ClassTransform plugin runtime Java source compilation", "ClassTransform transformer registration and instrumentation lifecycle", "Transformer authoring under src/transformers/java"],
+      "non_goals": ["Do not implement code during planning.", "Do not design target-application-specific unsafe behavior.", "Do not require explicit IDEA/plugin jar paths."]
+    },
+    "tech_stack": [
+      {"name": "Java", "version": "Java 8 source compatibility; tests run on Java 25 launcher", "usage_context": "PluginEntry, compiler helpers, metadata scanner, JUnit tests.", "config_files": ["build.gradle.kts"]},
+      {"name": "Gradle Kotlin DSL", "version": "wrapper-managed", "usage_context": "Build, dependencies, source sets, shadow jar, tests.", "config_files": ["settings.gradle.kts", "build.gradle.kts", "gradle/wrapper/gradle-wrapper.properties"]},
+      {"name": "Eclipse ECJ", "version": "3.32.0", "usage_context": "Current BatchCompiler usage; planned replacement uses Compiler API + INameEnvironment.", "config_files": ["build.gradle.kts"]},
+      {"name": "Lenni0451/ClassTransform", "version": "1.15.0", "usage_context": "TransformerManager, ClassProvider chain, MixinsTranslator, InjectionClassLoader tests.", "config_files": ["build.gradle.kts"]},
+      {"name": "ja-netfilter plugin API", "version": "2025.3.0", "usage_context": "PluginEntry, Environment instrumentation, PluginConfig.", "config_files": ["build.gradle.kts"]},
+      {"name": "JUnit Jupiter", "version": "5.10.2 BOM", "usage_context": "Regression tests for discovery, compiler, metadata, deferred lifecycle.", "config_files": ["build.gradle.kts"]}
+    ],
+    "conventions": [
+      "Main plugin entry is src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java.",
+      "PluginEntry.getTransformers() returns Collections.emptyList(); ClassTransform owns bytecode dispatch.",
+      "Transformer sources live under src/transformers/java and are copied to build/libs/transformers by Gradle build.",
+      "Runtime config defaults are resolved relative to PluginConfig.getFile().getParentFile(), not process working directory.",
+      "Tests are JUnit 5 under src/test/java/settingdust/janet/classtransform."
+    ],
+    "constraints": {
+      "hard": [
+        "Planning step must only write docs/plan artifacts; no source code implementation.",
+        "Use ECJ Compiler API with custom ClassLoader-aware INameEnvironment for runtime Java compilation.",
+        "Defer source compilation until target class name and target ClassLoader context are known.",
+        "Preserve recursive src/transformers/java enumeration; no ACTUAL_TRANSFORMER_SOURCE_SET_FILE and no hardcoded target class constant.",
+        "Do not require explicit user-specified IDEA/plugin jars/classpath entries.",
+        "Keep precompiled .class transformer discovery fallback."
+      ],
+      "soft": [
+        "Prefer small extracted helper classes over a broad rewrite of ClassTransformPlugin.",
+        "Keep Java source authoring as primary UX because IDE completion matters.",
+        "Metadata MVP accepts string target declarations first, including @CTransformer(name = \"example.Target\") and/or supported translated string metadata; class-literal targets are optional only when resolvable without target class loading."
+      ],
+      "compatibility": ["Main source set targets Java 8; test launcher uses Java 25.", "Existing config keys transformerJavaSources and transformerCompileOutputDir remain backward-compatibility concerns during the transition."],
+      "security_requirements": ["No secrets or credentials are required.", "Avoid embedding local absolute paths in source or published artifacts."]
+    },
+    "architecture_snapshot": {
+      "key_dirs": {"src/main/java": ["Plugin entry and compiler/metadata helpers."], "src/test/java": ["JUnit tests for discovery, compiler, lifecycle, and fallback."], "src/transformers/java": ["Transformer authoring source set."], "docs/plan/20260616-classloader-aware-ecj-deferred-compile": ["Planner artifacts."]},
+      "patterns": ["ja-netfilter loads plugins from JANF-Plugin-Entry manifest attribute.", "ClassTransform uses TransformerManager + ClassProvider + hookInstrumentation.", "Source transformers should be discovered from string source metadata, not class literals before compilation.", "Fallback precompiled .class discovery remains valid.", "If direct ClassTransform per-loader binding is unsupported, T3 may use a custom ClassFileTransformer bridge scoped by (loader, className, bytes) or must mark needs_replan if no clean path exists."],
+      "key_components": [
+        {"name": "ClassTransformPlugin", "location": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java", "responsibility": ["Implement ja-netfilter PluginEntry.", "Prepare metadata and hook Instrumentation.", "Register ClassTransform transformers."], "confidence": 0.95},
+        {"name": "Transformer metadata scanner", "location": "src/main/java/settingdust/janet/classtransform/metadata/*.java", "responsibility": ["Extract target names from transformer sources.", "Provide deterministic registration order."], "confidence": 0.8},
+        {"name": "ECJ compiler adapter", "location": "src/main/java/settingdust/janet/classtransform/compile/*.java", "responsibility": ["Compile sources with target ClassLoader-aware lookup.", "Capture diagnostics and bytecode output."], "confidence": 0.8},
+        {"name": "ClassTransformPluginTest", "location": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java", "responsibility": ["Protect discovery and runtime source compile/apply behavior.", "Add deferred compile and loader-specific regression coverage."], "confidence": 0.95}
+      ]
+    },
+    "research_digest": {
+      "relevant_files": [
+        {"path": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java", "purpose": ["Current runtime bootstrap and legacy ECJ path."], "why_relevant": ["Contains prepareTransformerDirectory, compileWithEcj, buildCompilerClassPath, and init lifecycle."], "key_elements": [{"element": "prepareTransformerDirectory", "type": "function", "location": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java:99", "description": "Chooses between config sources and runtime source scanning."}, {"element": "compileWithEcj", "type": "function", "location": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java:261", "description": "Current BatchCompiler-based runtime source compilation."}], "security_sensitivity": "internal", "contains_secrets": false, "reliability": "codebase", "confidence": 1.0},
+        {"path": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java", "purpose": ["Existing regression tests."], "why_relevant": ["Already asserts src/transformers/java enumeration and runtime source compile/apply behavior."], "key_elements": [{"element": "copyTransformerSourceSet", "type": "function", "location": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java:140", "description": "Copies the transformer source set recursively for runtime compile tests."}, {"element": "compilesLoadsAndAppliesJavaSourceTransformerAtRuntime", "type": "function", "location": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java:90", "description": "Current end-to-end runtime source compilation test."}], "security_sensitivity": "internal", "contains_secrets": false, "reliability": "codebase", "confidence": 1.0},
+        {"path": "src/transformers/java/**/*.java", "purpose": ["Generic source transformer compatibility cases."], "why_relevant": ["Existing source transformers show current annotation styles and compatibility risks for metadata scanning without relying on unsafe target-specific examples."], "key_elements": [{"element": "existing source transformer compatibility case", "type": "pattern", "location": "src/transformers/java/**/*.java", "description": "Some existing sources may use class-literal target references; deferred compile MVP must support string target metadata first and treat class literals as optional when safely resolvable."}], "security_sensitivity": "internal", "contains_secrets": false, "reliability": "codebase", "confidence": 0.9},
+        {"path": "build.gradle.kts", "purpose": ["Build and dependency configuration."], "why_relevant": ["Confirms ECJ dependency, Java toolchains, tests, and source-set layout."], "key_elements": [{"element": "ecjVersion", "type": "variable", "location": "build.gradle.kts:11", "description": "Pinned ECJ version 3.32.0."}, {"element": "transformers source set", "type": "pattern", "location": "build.gradle.kts:46", "description": "Defines src/transformers/java as a dedicated authoring source set."}], "security_sensitivity": "internal", "contains_secrets": false, "reliability": "codebase", "confidence": 1.0}
+      ],
+      "patterns_found": [
+        {"name": "ja-netfilter manifest plugin entry", "category": "plugin-loading", "confidence": 0.95, "source": "codebase_analysis", "example_location": ["build.gradle.kts:69-77"]},
+        {"name": "ClassTransform instrumentation hook", "category": "java-instrumentation", "confidence": 0.95, "source": "codebase_analysis", "example_location": ["src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java:67-90"]},
+        {"name": "Recursive transformer source-set enumeration", "category": "test-pattern", "confidence": 0.95, "source": "codebase_analysis", "example_location": ["src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java:140-163"]}
+      ],
+      "dependencies": {"internal": ["ClassTransformPlugin -> source metadata scanner", "ClassTransformPlugin -> ECJ compiler adapter", "README.md -> runtime authoring docs"], "external": ["ja-netfilter plugin API", "Lenni0451/ClassTransform", "Eclipse ECJ", "JUnit 5"]},
+      "gotchas": [
+        {"text": "ClassTransform and ja-netfilter both work through ClassFileTransformer; transformer order must be validated in the real JVM path.", "confidence": 0.9},
+        {"text": "BasicClassProvider does not support getAllClasses; wildcard package registration is unsafe for this design.", "confidence": 0.95},
+        {"text": "ECJ resources may need ClassLoader-based package/class resource lookup rather than explicit classpath entries.", "confidence": 0.95}
+      ],
+      "domain_context": {
+        "security_considerations": [{"area": "Java agent/plugin runtime", "location": "PluginEntry.init", "concern": "Instrumentation can transform arbitrary classes; keep the design generic and avoid target-specific unsafe guidance."}],
+        "testing_patterns": {"framework": "JUnit 5", "coverage_areas": ["discovery", "runtime source compilation", "ClassTransform integration", "loader-specific regression"], "test_organization": "src/test/java/settingdust/janet/classtransform", "mock_patterns": ["temporary config directories", "isolated ClassLoader fixtures", "InjectionClassLoader"]},
+        "error_handling": "Prefer actionable diagnostics for metadata parsing, ECJ resolution, and deferred registration failures.",
+        "data_flow": "Transformer source files are scanned and indexed by string target metadata such as example.Target, compiled only when a target ClassLoader is known, then registered through direct ClassTransform binding or a scoped bridge fallback and exercised via instrumentation."
+      },
+      "open_questions": [
+        {"question": "Does ClassTransform support per-target-loader provider binding cleanly?", "context": "T3 has a non-blocking decision gate: prefer direct manager/provider binding; otherwise use a custom ClassFileTransformer bridge receiving (loader, className, bytes); if neither is viable, mark needs_replan.", "type": "research", "affects": ["T3-deferred-runtime-integration"]}
+      ]
+    },
+    "prior_decisions": [
+      {"decision": "Use Java source transformer authoring as the primary UX.", "rationale": ["IDE completion matters.", "Source distribution stays useful."], "evidence": ["user task_definition", "README.md:25-40"], "confidence": 0.98, "linked_constraints": ["Keep precompiled fallback"], "linked_patterns": ["Dedicated src/transformers/java source set"]},
+      {"decision": "Use ECJ internal Compiler API rather than BatchCompiler -classpath for runtime compilation.", "rationale": ["Target loader-owned dependencies are not expressible as a simple explicit classpath.", "Need classloader-aware binary lookup."], "evidence": ["user task_definition", "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java:261-350"], "confidence": 0.98, "linked_constraints": ["No explicit IDEA/plugin jar paths"], "linked_patterns": ["ECJ dependency in build.gradle.kts"]},
+      {"decision": "Defer source compilation until the target class name and target ClassLoader are known.", "rationale": ["Prevents startup chicken/egg between transformer discovery and target resolution."], "evidence": ["user task_definition", "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java:90-137"], "confidence": 0.95, "linked_constraints": ["Startup should only scan and hook"], "linked_patterns": ["ClassTransform instrumentation hook"]},
+      {"decision": "Standardize metadata MVP on string target declarations before runtime integration.", "rationale": ["Class literals may be unavailable before the target ClassLoader context exists.", "String metadata lets T2 build a deterministic target-to-source index before T3."], "evidence": ["reviewer required changes", "docs/plan/20260616-classloader-aware-ecj-deferred-compile/plan.yaml:T2-source-metadata-index"], "confidence": 0.98, "linked_constraints": ["No target class loading during metadata scan"], "linked_patterns": ["String metadata scanner contract"]}
+    ],
+    "reuse_notes": [{"path": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java", "trust": "high"}, {"path": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java", "trust": "high"}, {"path": "src/transformers/java/**/*.java", "trust": "high"}, {"path": "README.md", "trust": "high"}]
+  }
+}

@@ -1,0 +1,361 @@
+{
+  "context_envelope": {
+    "meta": {
+      "plan_id": "20260616-instrumentation-class-provider-replacement",
+      "created_at": "2026-06-16T00:00:00+08:00",
+      "last_updated": "2026-06-16T00:00:00+08:00",
+      "version": 1,
+      "source": [
+        "user_request",
+        "intellij_index_mcp"
+      ]
+    },
+    "scope": {
+      "purpose": [
+        "Reusable implementation context for replacing the current custom provider with ClassTransform InstrumentationClassProvider.",
+        "Caches IntelliJ Index MCP semantic findings so future agents do not re-discover provider APIs and runtime usage points."
+      ],
+      "applies_to": [
+        "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java",
+        "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java",
+        "src/test/java/settingdust/janet/classtransform/*Provider*Test.java",
+        "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java"
+      ],
+      "non_goals": [
+        "Do not modify src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java.",
+        "Do not reintroduce broad debug noise or repository-content censorship tests.",
+        "Do not replace ECJ deferred compilation with javax.tools."
+      ]
+    },
+    "tech_stack": [
+      {
+        "name": "Java",
+        "version": "8 bytecode target; compileJava uses JDK 25 with --release 8",
+        "usage_context": "Main plugin/runtime sources",
+        "config_files": ["build.gradle.kts"]
+      },
+      {
+        "name": "ClassTransform",
+        "version": "1.15.0",
+        "usage_context": "TransformerManager, additional class providers, mixins translator",
+        "config_files": ["build.gradle.kts"]
+      },
+      {
+        "name": "ja-netfilter",
+        "version": "2025.3.0",
+        "usage_context": "PluginEntry Environment provides Instrumentation",
+        "config_files": ["build.gradle.kts"]
+      },
+      {
+        "name": "ECJ",
+        "version": "3.46.0",
+        "usage_context": "Deferred runtime Java transformer compilation",
+        "config_files": ["build.gradle.kts"]
+      },
+      {
+        "name": "JUnit Jupiter",
+        "version": "5.10.2 BOM",
+        "usage_context": "Unit/integration tests",
+        "config_files": ["build.gradle.kts"]
+      }
+    ],
+    "conventions": [
+      "Production logging uses com.janetfilter.core.commons.DebugInfo and should remain focused on recognized transformers, compile events, transform application, and application-path events.",
+      "Deferred runtime tests use in-memory class loaders and ECJ-compiled byte arrays for target classes/dependencies.",
+      "Class names are normalized from slash to dot before metadata/provider lookup."
+    ],
+    "constraints": {
+      "hard": [
+        "Must use IntelliJ Index MCP semantic evidence for implementation planning.",
+        "Must use InstrumentationClassProvider as the replacement for loader/resource-backed class resolution.",
+        "Must preserve ECJ deferred source compilation and target-loader-aware compile classpath.",
+        "Must not edit src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java."
+      ],
+      "soft": [
+        "Prefer existing ClassTransform providers such as DelegatingClassProvider, PathClassProvider, and MapClassProvider over new broad custom providers.",
+        "If in-flight target bytes require a tiny provider, keep it scoped and do not recreate loader-aware path/cache behavior."
+      ],
+      "compatibility": [
+        "ClassTransform additionalclassprovider 1.15.0 is already declared as implementation and shadow dependency.",
+        "ClassTransformPlugin.init currently obtains Environment.getInstrumentation and rejects null."
+      ],
+      "security_requirements": []
+    },
+    "architecture_snapshot": {
+      "key_dirs": {
+        "src/main/java/settingdust/janet/classtransform": [
+          "Plugin entry, deferred runtime, current class-provider implementation"
+        ],
+        "src/test/java/settingdust/janet/classtransform": [
+          "Runtime/provider/plugin tests"
+        ],
+        "src/transformers/java": [
+          "User/runtime transformer sources; lermitage transformer is user-owned"
+        ]
+      },
+      "patterns": [
+        "DeferredTransformerRuntime installs as one ClassFileTransformer and compiles matching Java transformer sources lazily when the target class is transformed.",
+        "DeferredTransformerContext currently creates one TransformerManager per target loader context.",
+        "Precompiled transformer registration reads class files directly from compiledOutputDir/sourceRoot and logs recognized target metadata."
+      ],
+      "key_components": [
+        {
+          "name": "ClassTransformPlugin",
+          "location": "src/main/java/settingdust/janet/classtransform/ClassTransformPlugin.java:51",
+          "responsibility": [
+            "Obtains live Instrumentation from ja-netfilter Environment.",
+            "Scans transformer source root and creates DeferredTransformerRuntime.",
+            "Installs runtime transformer."
+          ],
+          "confidence": 0.95
+        },
+        {
+          "name": "DeferredTransformerRuntime",
+          "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:34",
+          "responsibility": [
+            "ClassFileTransformer entry point.",
+            "Maps target class names to runtime Java transformer metadata.",
+            "Owns per-loader DeferredTransformerContext and ECJ compile/register flow."
+          ],
+          "confidence": 0.95
+        },
+        {
+          "name": "LoaderAwareClassProvider",
+          "location": "src/main/java/settingdust/janet/classtransform/LoaderAwareClassProvider.java:17",
+          "responsibility": [
+            "Current custom provider: in-flight bytes, compiled/source-root reads, target/plugin loader reads, cache, getAllClasses.",
+            "Target for removal/replacement."
+          ],
+          "confidence": 0.95
+        },
+        {
+          "name": "InstrumentationClassProvider",
+          "location": "additionalclassprovider-1.15.0-sources.jar!/InstrumentationClassProvider.java:25",
+          "responsibility": [
+            "ClassTransform-provided IClassProvider and ClassFileTransformer.",
+            "Tracks observed non-null class loaders through transform and reads class resources from them."
+          ],
+          "confidence": 0.95
+        }
+      ]
+    },
+    "research_digest": {
+      "relevant_files": [
+        {
+          "path": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java",
+          "purpose": ["Deferred runtime integration point"],
+          "why_relevant": ["Constructs LoaderAwareClassProvider and TransformerManager; owns transform in-flight scope and ECJ compile path."],
+          "key_elements": [
+            {
+              "element": "DeferredTransformerRuntime(..., Instrumentation instrumentation)",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:42",
+              "description": "Constructor accepts Instrumentation but current code does not use it for provider construction."
+            },
+            {
+              "element": "transform",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:62",
+              "description": "Normalizes target class, enters classProvider in-flight scope, ensures compile, calls transformerManager.transform, logs applied transform."
+            },
+            {
+              "element": "DeferredTransformerContext.classProvider",
+              "type": "variable",
+              "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:167",
+              "description": "Currently typed LoaderAwareClassProvider and passed to new TransformerManager(classProvider)."
+            },
+            {
+              "element": "targetLoaderDependencies",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:121",
+              "description": "Preserves target loader plus plugin class loader for ECJ classpath."
+            }
+          ],
+          "security_sensitivity": "internal",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.95
+        },
+        {
+          "path": "src/main/java/settingdust/janet/classtransform/LoaderAwareClassProvider.java",
+          "purpose": ["Current custom provider to remove"],
+          "why_relevant": ["Implements behavior that must be mapped to InstrumentationClassProvider/library providers before removal."],
+          "key_elements": [
+            {
+              "element": "getClass",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/LoaderAwareClassProvider.java:63",
+              "description": "Checks in-flight bytes, cache, compiledOutputDir, sourceRoot, targetLoader, pluginClassLoader, then bootstrap/system resources."
+            },
+            {
+              "element": "getAllClasses",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/LoaderAwareClassProvider.java:91",
+              "description": "Enumerates compiledOutputDir and sourceRoot excluding nested compiled output."
+            },
+            {
+              "element": "enterInFlightClass/exitInFlightClass",
+              "type": "function",
+              "location": "src/main/java/settingdust/janet/classtransform/LoaderAwareClassProvider.java:44",
+              "description": "Scopes currently transforming target bytes so ClassTransform can resolve the target being transformed."
+            }
+          ],
+          "security_sensitivity": "internal",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.95
+        },
+        {
+          "path": "additionalclassprovider-1.15.0-sources.jar!/net/lenni0451/classtransform/additionalclassprovider/InstrumentationClassProvider.java",
+          "purpose": ["Replacement provider API"],
+          "why_relevant": ["Requested ClassTransform provider replacement; constructor and unsupported getAllClasses shape drive design."],
+          "key_elements": [
+            {
+              "element": "InstrumentationClassProvider(Instrumentation)",
+              "type": "function",
+              "location": "InstrumentationClassProvider.java:29",
+              "description": "Adds system class loader and registers this provider as Instrumentation transformer."
+            },
+            {
+              "element": "getClass",
+              "type": "function",
+              "location": "InstrumentationClassProvider.java:35",
+              "description": "Iterates observed class loaders and reads slash(name)+.class resources."
+            },
+            {
+              "element": "getAllClasses",
+              "type": "function",
+              "location": "InstrumentationClassProvider.java:50",
+              "description": "Throws UnsupportedOperationException."
+            },
+            {
+              "element": "transform",
+              "type": "function",
+              "location": "InstrumentationClassProvider.java:65",
+              "description": "Records non-null loader, returns null."
+            }
+          ],
+          "security_sensitivity": "none",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.95
+        },
+        {
+          "path": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java",
+          "purpose": ["Runtime integration validation"],
+          "why_relevant": ["Contains target-loader-only dependency test and helpers for transform runtime behavior."],
+          "key_elements": [
+            {
+              "element": "defersJavaSourceCompilationUntilTargetLoaderIsKnown",
+              "type": "function",
+              "location": "src/test/java/settingdust/janet/classtransform/ClassTransformPluginTest.java:109",
+              "description": "Validates hidden.Dependency exists only in target loader and ECJ deferred compile still succeeds."
+            }
+          ],
+          "security_sensitivity": "internal",
+          "contains_secrets": false,
+          "reliability": "codebase",
+          "confidence": 0.9
+        }
+      ],
+      "patterns_found": [
+        {
+          "name": "Instrumentation-backed provider composition",
+          "category": "provider-chain",
+          "confidence": 0.85,
+          "source": "codebase_analysis",
+          "example_location": ["DelegatingClassProvider.java:15", "PathClassProvider.java:29", "MapClassProvider.java:21"]
+        },
+        {
+          "name": "Deferred ECJ compile per target loader",
+          "category": "runtime-compilation",
+          "confidence": 0.95,
+          "source": "codebase_analysis",
+          "example_location": ["DeferredTransformerRuntime.java:179", "ClassTransformPluginTest.java:109"]
+        }
+      ],
+      "dependencies": {
+        "internal": [
+          "DeferredTransformerRuntime -> LoaderAwareClassProvider -> TransformerManager",
+          "ClassTransformPlugin -> DeferredTransformerRuntime -> Instrumentation.addTransformer",
+          "DeferredTransformerRuntime -> EcjClassLoaderCompiler(targetLoaderDependencies)"
+        ],
+        "external": [
+          "net.lenni0451.classtransform:core:1.15.0",
+          "net.lenni0451.classtransform:additionalclassprovider:1.15.0",
+          "com.gitee.ja-netfilter:ja-netfilter:2025.3.0",
+          "org.eclipse.jdt:ecj:3.46.0"
+        ]
+      },
+      "gotchas": [
+        {
+          "text": "Directly using only InstrumentationClassProvider would lose getAllClasses enumeration and compiled/source-root transformer lookup.",
+          "confidence": 0.95
+        },
+        {
+          "text": "InstrumentationClassProvider observes loaders through transformer callbacks; tests need a proxy/fake flow to record addTransformer or directly invoke transform on the provider if exposed through runtime design.",
+          "confidence": 0.85
+        },
+        {
+          "text": "Current custom provider's in-flight classfileBuffer behavior is not provided by InstrumentationClassProvider and may require a small first-delegate provider.",
+          "confidence": 0.85
+        }
+      ],
+      "domain_context": {
+        "security_considerations": [],
+        "testing_patterns": {
+          "framework": "JUnit 5",
+          "coverage_areas": [
+            "deferred runtime install",
+            "target-loader-only ECJ dependencies",
+            "precompiled/runtime Java transformer registration",
+            "logging verbosity"
+          ],
+          "test_organization": "Package-local Java tests under src/test/java/settingdust/janet/classtransform",
+          "mock_patterns": [
+            "Instrumentation dynamic Proxy/InvocationHandler",
+            "URLClassLoader/InMemoryClassLoader with ECJ-produced byte arrays"
+          ]
+        },
+        "error_handling": "Runtime wraps deferred transformation failures with DebugInfo.error and IllegalStateException for checked exceptions.",
+        "data_flow": "ClassTransformPlugin.init -> DeferredTransformerRuntime(sourceRoot, compiledOutputDir, plugin loader, sourceIndex, instrumentation) -> install -> transform(loader, className, bytes) -> ensureCompiled(target loader deps) -> TransformerManager.transform."
+      },
+      "open_questions": [
+        {
+          "question": "Should a tiny in-flight provider remain to serve classfileBuffer for the currently transformed target?",
+          "context": "InstrumentationClassProvider reads class-loader resources, not the transform buffer.",
+          "type": "decision_blocker",
+          "affects": ["T2-provider-replacement"]
+        }
+      ]
+    },
+    "prior_decisions": [
+      {
+        "decision": "Java source authoring remains primary; runtime source compilation uses ECJ, not javax.tools.",
+        "rationale": ["Existing DeferredTransformerRuntime and tests depend on EcjClassLoaderCompiler."],
+        "evidence": ["src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:224"],
+        "confidence": 0.95,
+        "linked_constraints": ["Preserve ECJ deferred source compilation"],
+        "linked_patterns": ["Deferred ECJ compile per target loader"]
+      },
+      {
+        "decision": "Recognized transformer and application-path logs should be preserved, while high-volume provider lookup logs should not be reintroduced.",
+        "rationale": ["User explicitly requested preserving logs and avoiding broad debug noise."],
+        "evidence": ["src/main/java/settingdust/janet/classtransform/DeferredTransformerRuntime.java:142", "src/test/java/settingdust/janet/classtransform/LoggingVerbosityTest.java:16"],
+        "confidence": 0.9,
+        "linked_constraints": ["Preserve recognized-transformer logs"],
+        "linked_patterns": []
+      }
+    ],
+    "reuse_notes": [
+      {
+        "path": "docs/plan/20260616-classloader-aware-ecj-deferred-compile/context_envelope.json",
+        "trust": "high"
+      },
+      {
+        "path": "src/transformers/java/lermitage/JetBrainsLicenseCheckTransformer.java",
+        "trust": "high"
+      }
+    ]
+  }
+}

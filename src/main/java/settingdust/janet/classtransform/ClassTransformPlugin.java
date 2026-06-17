@@ -5,28 +5,17 @@ import com.janetfilter.core.models.FilterRule;
 import com.janetfilter.core.plugin.MyTransformer;
 import com.janetfilter.core.plugin.PluginConfig;
 import com.janetfilter.core.plugin.PluginEntry;
-import net.lenni0451.classtransform.additionalclassprovider.DelegatingClassProvider;
-import net.lenni0451.classtransform.TransformerManager;
-import net.lenni0451.classtransform.additionalclassprovider.InstrumentationClassProvider;
-import net.lenni0451.classtransform.additionalclassprovider.PathClassProvider;
-import net.lenni0451.classtransform.mixinstranslator.MixinsTranslator;
 
-import javax.tools.Diagnostic;
-import javax.tools.DiagnosticCollector;
-import javax.tools.JavaCompiler;
-import javax.tools.JavaFileObject;
-import javax.tools.StandardJavaFileManager;
-import javax.tools.StandardLocation;
-import javax.tools.ToolProvider;
 import java.io.File;
 import java.io.IOException;
 import java.lang.instrument.Instrumentation;
-import java.net.URL;
-import java.net.URLClassLoader;
-import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.CodeSource;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -40,9 +29,8 @@ public final class ClassTransformPlugin implements PluginEntry {
     private static final String TRANSFORMER_SOURCES_KEY = "transformerJavaSources";
     private static final String COMPILE_OUTPUT_DIR_KEY = "transformerCompileOutputDir";
     private static final String DEFAULT_TRANSFORMER_DIR_NAME = "transformers";
+    private static final String PLUGIN_ENTRY_CLASS = "settingdust.janet.classtransform.ClassTransformPlugin";
     private static final Pattern ENTRY_SEPARATOR = Pattern.compile("[,;\\r\\n]+");
-
-    private TransformerManager transformerManager;
 
     @Override
     public String getName() {
@@ -61,7 +49,7 @@ public final class ClassTransformPlugin implements PluginEntry {
 
     @Override
     public String getDescription() {
-        return "Bootstraps ClassTransform from a ja-netfilter plugin.";
+        return "Bootstraps ClassTransform for ja-netfilter";
     }
 
     @Override
@@ -71,23 +59,20 @@ public final class ClassTransformPlugin implements PluginEntry {
             throw new IllegalStateException("ja-netfilter Environment did not provide Instrumentation");
         }
 
-        final Path transformerDir = prepareTransformerDirectory(config);
-        if (!Files.isDirectory(transformerDir)) {
-            this.transformerManager = new TransformerManager(new InstrumentationClassProvider(instrumentation));
-        } else {
-            this.transformerManager = new TransformerManager(new DelegatingClassProvider(
-                new PathClassProvider(transformerDir),
-                new InstrumentationClassProvider(instrumentation)
-            ));
-        }
-
-        this.transformerManager.addTransformerPreprocessor(new MixinsTranslator());
-
-        for (final String transformerClassName : discoverTransformerClassNames(transformerDir)) {
-            this.transformerManager.addTransformer(transformerClassName);
-        }
-
-        this.transformerManager.hookInstrumentation(instrumentation);
+        final Path sourceRoot = resolveTransformerSourceRoot(config);
+        final Path compiledOutputDir = resolveCompileOutputDir(config);
+        final List<Path> transformerSources = readTransformerSources(config);
+        ensureCompileOutputDoesNotContainSources(compiledOutputDir, transformerSources);
+        final SourceIndexManager sourceIndexManager = new SourceIndexManager(sourceRoot, transformerSources);
+        final InstrumentationSourceRuntime runtime = new InstrumentationSourceRuntime(
+                sourceRoot,
+                compiledOutputDir,
+                ClassTransformPlugin.class.getClassLoader(),
+                sourceIndexManager,
+                ecjRuntimeFallbackCandidates(environment),
+                PLUGIN_ENTRY_CLASS
+        );
+        runtime.install(instrumentation);
     }
 
     @Override
@@ -98,11 +83,11 @@ public final class ClassTransformPlugin implements PluginEntry {
     }
 
     static Path prepareTransformerDirectory(final PluginConfig config) {
-        final List<Path> transformerSources = readTransformerSources(config);
-        if (transformerSources.isEmpty()) {
-            return resolveConfigDirectory(config).resolve(DEFAULT_TRANSFORMER_DIR_NAME).normalize();
-        }
-        return compileTransformerSources(config, transformerSources);
+        return resolveCompileOutputDir(config);
+    }
+
+    static Path resolveTransformerSourceRoot(final PluginConfig config) {
+        return resolveConfigDirectory(config).resolve(DEFAULT_TRANSFORMER_DIR_NAME).normalize();
     }
 
     private static Path resolveConfigDirectory(final PluginConfig config) {
@@ -118,23 +103,33 @@ public final class ClassTransformPlugin implements PluginEntry {
     }
 
     static List<String> discoverTransformerClassNames(final Path transformerDir) {
+        return discoverTransformerClassNames(transformerDir, transformerDir.resolve(".compiled"));
+    }
+
+    static List<String> discoverTransformerClassNames(final Path transformerDir, final Path excludedRoot) {
         if (!Files.isDirectory(transformerDir)) {
             return Collections.emptyList();
         }
 
         final List<String> classNames = new ArrayList<>();
+        final Path normalizedExcludedRoot = excludedRoot == null ? null : excludedRoot.toAbsolutePath().normalize();
         try (Stream<Path> paths = Files.walk(transformerDir)) {
             paths
-                .filter(Files::isRegularFile)
-                .filter(path -> path.getFileName().toString().endsWith(".class"))
-                .filter(path -> !path.getFileName().toString().contains("$"))
-                .forEach(path -> classNames.add(toClassName(transformerDir, path)));
+                    .filter(Files::isRegularFile)
+                    .filter(path -> !isUnder(path, normalizedExcludedRoot))
+                    .filter(path -> path.getFileName().toString().endsWith(".class"))
+                    .filter(path -> !path.getFileName().toString().contains("$"))
+                    .forEach(path -> classNames.add(toClassName(transformerDir, path)));
         } catch (final IOException e) {
             throw new IllegalStateException("Failed to scan transformer classes in " + transformerDir, e);
         }
 
         Collections.sort(classNames);
         return classNames;
+    }
+
+    private static boolean isUnder(final Path path, final Path possibleParent) {
+        return possibleParent != null && path.toAbsolutePath().normalize().startsWith(possibleParent);
     }
 
     private static String toClassName(final Path root, final Path classFile) {
@@ -211,76 +206,104 @@ public final class ClassTransformPlugin implements PluginEntry {
         }
     }
 
-    private static Path compileTransformerSources(final PluginConfig config, final List<Path> sources) {
-        final JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
-        if (compiler == null) {
-            throw new IllegalStateException("Compiling configured transformerJavaSources requires a JDK; current runtime does not provide javax.tools.JavaCompiler");
-        }
-
-        final Path outputDir = resolveCompileOutputDir(config);
-        try {
-            recreateDirectory(outputDir);
-            final DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
-            try (StandardJavaFileManager fileManager = compiler.getStandardFileManager(diagnostics, null, StandardCharsets.UTF_8)) {
-                fileManager.setLocation(StandardLocation.CLASS_OUTPUT, Collections.singleton(outputDir.toFile()));
-                final List<String> options = new ArrayList<>();
-                final String classPath = buildCompilerClassPath(outputDir);
-                if (!classPath.isEmpty()) {
-                    options.add("-classpath");
-                    options.add(classPath);
-                }
-
-                final Boolean success = compiler.getTask(
-                    null,
-                    fileManager,
-                    diagnostics,
-                    options,
-                    null,
-                    fileManager.getJavaFileObjectsFromFiles(toFiles(sources))
-                ).call();
-                if (!Boolean.TRUE.equals(success)) {
-                    throw new IllegalStateException(
-                        "Failed to compile configured transformer Java sources: " + sources + formatDiagnostics(diagnostics)
-                    );
-                }
-            }
-        } catch (final IOException e) {
-            throw new IllegalStateException("Failed to compile configured transformer Java sources into " + outputDir, e);
-        }
-
-        return outputDir;
+    private static List<Path> ecjRuntimeFallbackCandidates(final Environment environment) {
+        final Set<Path> candidates = new LinkedHashSet<>();
+        addPluginCodeSourceCandidate(candidates);
+        addEnvironmentPluginDirectoryCandidates(candidates, environment);
+        final List<Path> result = new ArrayList<>(candidates);
+        Collections.sort(result);
+        return result;
     }
 
-    private static String formatDiagnostics(final DiagnosticCollector<JavaFileObject> diagnostics) {
-        final List<Diagnostic<? extends JavaFileObject>> collected = diagnostics.getDiagnostics();
-        if (collected.isEmpty()) {
-            return "";
-        }
-
-        final StringBuilder message = new StringBuilder(". Compiler diagnostics:");
-        for (final Diagnostic<? extends JavaFileObject> diagnostic : collected) {
-            message.append(System.lineSeparator()).append("- ");
-            final JavaFileObject source = diagnostic.getSource();
-            if (source != null) {
-                message.append(source.getName());
-                appendPosition(message, diagnostic);
-                message.append(": ");
-            }
-            message.append(diagnostic.getKind()).append(": ");
-            message.append(diagnostic.getMessage(null));
-        }
-        return message.toString();
-    }
-
-    private static void appendPosition(final StringBuilder message, final Diagnostic<? extends JavaFileObject> diagnostic) {
-        if (diagnostic.getLineNumber() == Diagnostic.NOPOS) {
+    private static void addPluginCodeSourceCandidate(final Set<Path> candidates) {
+        final CodeSource codeSource = ClassTransformPlugin.class.getProtectionDomain() == null
+            ? null
+            : ClassTransformPlugin.class.getProtectionDomain().getCodeSource();
+        if (codeSource == null || codeSource.getLocation() == null) {
             return;
         }
-        message.append(':').append(diagnostic.getLineNumber());
-        if (diagnostic.getColumnNumber() != Diagnostic.NOPOS) {
-            message.append(':').append(diagnostic.getColumnNumber());
+        try {
+            final URI uri = codeSource.getLocation().toURI();
+            final Path path = Paths.get(uri).toAbsolutePath().normalize();
+            if (Files.isRegularFile(path) && isJar(path) && isClassTransformJarName(path)) {
+                candidates.add(path);
+            }
+        } catch (final Exception ignored) {
+            // Best-effort only; the fallback still stays limited to explicit plugin candidates.
         }
     }
+
+    private static void addEnvironmentPluginDirectoryCandidates(final Set<Path> candidates, final Environment environment) {
+        if (environment == null) {
+            return;
+        }
+        for (final Method method : environment.getClass().getMethods()) {
+            if (method.getParameterTypes().length != 0 || !looksLikePluginPathName(method.getName())) {
+                continue;
+            }
+            try {
+                addPathCandidate(candidates, method.invoke(environment));
+            } catch (final Exception ignored) {
+                // Optional compatibility path for ja-netfilter versions exposing a plugin path accessor.
+            }
+        }
+        Class<?> type = environment.getClass();
+        while (type != null) {
+            for (final Field field : type.getDeclaredFields()) {
+                if (!looksLikePluginPathName(field.getName())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    addPathCandidate(candidates, field.get(environment));
+                } catch (final Exception ignored) {
+                    // Optional compatibility path for ja-netfilter versions storing a plugin path field.
+                }
+            }
+            type = type.getSuperclass();
+        }
+    }
+
+    private static boolean looksLikePluginPathName(final String name) {
+        final String normalized = name.toLowerCase(java.util.Locale.ROOT);
+        return normalized.contains("plugin") && (normalized.contains("dir") || normalized.contains("path") || normalized.contains("file"));
+    }
+
+    private static void addPathCandidate(final Set<Path> candidates, final Object value) {
+        if (value instanceof Path) {
+            addPathCandidate(candidates, (Path) value);
+        } else if (value instanceof File) {
+            addPathCandidate(candidates, ((File) value).toPath());
+        }
+    }
+
+    private static void addPathCandidate(final Set<Path> candidates, final Path path) {
+        if (path == null) {
+            return;
+        }
+        final Path normalized = path.toAbsolutePath().normalize();
+        if (Files.isDirectory(normalized) || (Files.isRegularFile(normalized) && isJar(normalized) && isClassTransformJarName(normalized))) {
+            candidates.add(normalized);
+        }
+    }
+
+    private static boolean isJar(final Path path) {
+        return path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".jar");
+    }
+
+    private static boolean isClassTransformJarName(final Path path) {
+        return path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).contains("classtransform");
+    }
+
+    private static void ensureCompileOutputDoesNotContainSources(final Path compiledOutputDir, final List<Path> transformerSources) {
+        final Path normalizedOutputDir = compiledOutputDir.toAbsolutePath().normalize();
+        for (final Path source : transformerSources) {
+            if (source.toAbsolutePath().normalize().startsWith(normalizedOutputDir)) {
+                throw new IllegalArgumentException("Configured transformer compile output directory must not contain transformer Java source: " + source);
+            }
+        }
+    }
+
 
     private static Path resolveCompileOutputDir(final PluginConfig config) {
         if (config != null) {
@@ -293,63 +316,6 @@ public final class ClassTransformPlugin implements PluginEntry {
                 }
             }
         }
-        return resolveConfigDirectory(config).resolve(DEFAULT_TRANSFORMER_DIR_NAME).normalize();
-    }
-
-    private static void recreateDirectory(final Path directory) throws IOException {
-        if (Files.exists(directory)) {
-            final List<Path> paths = new ArrayList<>();
-            try (Stream<Path> directoryPaths = Files.walk(directory)) {
-                directoryPaths.forEach(paths::add);
-            }
-            Collections.reverse(paths);
-            for (final Path path : paths) {
-                Files.delete(path);
-            }
-        }
-        Files.createDirectories(directory);
-    }
-
-    private static List<File> toFiles(final List<Path> paths) {
-        final List<File> files = new ArrayList<>(paths.size());
-        for (final Path path : paths) {
-            files.add(path.toFile());
-        }
-        return files;
-    }
-
-    private static String buildCompilerClassPath(final Path outputDir) {
-        final Set<String> entries = new LinkedHashSet<>();
-        entries.add(outputDir.toString());
-
-        final String javaClassPath = System.getProperty("java.class.path");
-        if (javaClassPath != null && !javaClassPath.trim().isEmpty()) {
-            for (final String entry : javaClassPath.split(Pattern.quote(File.pathSeparator))) {
-                if (!entry.trim().isEmpty()) {
-                    entries.add(entry);
-                }
-            }
-        }
-
-        ClassLoader loader = ClassTransformPlugin.class.getClassLoader();
-        while (loader != null) {
-            if (loader instanceof URLClassLoader) {
-                for (final URL url : ((URLClassLoader) loader).getURLs()) {
-                    if ("file".equals(url.getProtocol())) {
-                        entries.add(new File(url.getPath()).getAbsolutePath());
-                    }
-                }
-            }
-            loader = loader.getParent();
-        }
-
-        final StringBuilder classPath = new StringBuilder();
-        for (final String entry : entries) {
-            if (classPath.length() > 0) {
-                classPath.append(File.pathSeparator);
-            }
-            classPath.append(entry);
-        }
-        return classPath.toString();
+        return resolveConfigDirectory(config).resolve(DEFAULT_TRANSFORMER_DIR_NAME).resolve(".compiled").normalize();
     }
 }
