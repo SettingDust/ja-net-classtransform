@@ -1,0 +1,28 @@
+package rainbow_brackets;
+
+import com.github.izhangzhihao.rainbow.brackets.ദḿ;
+import com.github.izhangzhihao.rainbow.brackets.ἥὰ;
+import com.janetfilter.core.commons.DebugInfo;
+import com.llamalad7.mixinextras.sugar.Local;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import java.lang.reflect.InvocationTargetException;
+
+@Mixin(targets = "com.github.izhangzhihao.rainbow.brackets.settings.〡Έ")
+public class SettingsTransformer {
+    @Inject(method = "Ṧῷ", at = @At(value = "INVOKE", target = "Ljavax/swing/JEditorPane;setText(Ljava/lang/String;)V"))
+    private void janet$log(CallbackInfo ci, @Local(index = 1) ἥὰ status) throws
+            NoSuchMethodException,
+            InvocationTargetException,
+            IllegalAccessException {
+        DebugInfo.info("status=" + status.getClass());
+        DebugInfo.info("sameC0611=" + (status == ദḿ.ᾙѲ));
+        DebugInfo.info("valid=" + ἥὰ.class.getDeclaredMethod("ѕۆ").invoke(status));
+        DebugInfo.info("m5808=[" + status.ᅭἻ() + "]");
+        DebugInfo.info("id status=" + System.identityHashCode(status));
+        DebugInfo.info("id C0611=" + System.identityHashCode(ദḿ.ᾙѲ));
+    }
+}
